@@ -456,6 +456,25 @@ describe("assertSyncOperationsConfined", () => {
     })).not.toThrow();
   });
 
+  it.skipIf(process.platform !== "win32")("accepts Windows host paths on either side of a transfer", () => {
+    const hostRoot = "C:\\paperclip\\staging";
+    const archive = `${hostRoot}\\workspace.tar`;
+    const inbound = { sourceRoots: [hostRoot], targetRoots: ["/remote/ws"], hostSide: "source" } as const;
+    const outbound = { sourceRoots: ["/remote/ws"], targetRoots: [hostRoot], hostSide: "target" } as const;
+
+    expect(() => assertSyncOperationsConfined(op("/remote/ws/workspace.tar", archive), inbound)).not.toThrow();
+    expect(() => assertSyncOperationsConfined(op(archive, "/remote/ws/workspace.tar"), outbound)).not.toThrow();
+    expect(() => assertSyncOperationsConfined(op("/remote/ws/workspace.tar", "D:\\unrelated\\workspace.tar"), inbound)).toThrow();
+    expect(() => assertSyncOperationsConfined(op(archive, "C:\\paperclip\\staging\\workspace.tar"), outbound)).toThrow();
+  });
+
+  it.skipIf(process.platform !== "win32")("rejects reserved Windows device names on the host side", () => {
+    const root = "C:\\paperclip\\staging";
+    expect(() => assertSyncOperationsConfined(op("/remote/ws/archive", `${root}\\NUL`), {
+      sourceRoots: [root], targetRoots: ["/remote/ws"], hostSide: "source",
+    })).toThrow(/confined absolute path/);
+  });
+
   it("rejects a relative target", () => {
     expect(() => assertSyncOperationsConfined(op("relative/path"), {
       sourceRoots: ["/host/src"], targetRoots: ["/remote/ws"],

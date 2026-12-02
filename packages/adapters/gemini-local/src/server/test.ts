@@ -207,10 +207,7 @@ export async function testEnvironment(
       const args = ["--output-format", "stream-json", "--prompt", "Respond with hello."];
       if (model && model !== DEFAULT_GEMINI_LOCAL_MODEL) args.push("--model", model);
       if (approvalMode !== "default") args.push("--approval-mode", approvalMode);
-      
-      // Always disable sandbox to prevent FatalSandboxError
-      args.push("--sandbox=none");
-      
+      args.push(sandbox ? "--sandbox" : "--sandbox=none");
       if (extraArgs.length > 0) args.push(...extraArgs);
 
       const probe = await runAdapterExecutionTargetProcess(

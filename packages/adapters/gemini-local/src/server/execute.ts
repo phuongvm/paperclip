@@ -39,6 +39,7 @@ import {
   buildRuntimeToolsEnv,
   buildInvocationEnvForLogs,
   ensurePaperclipSkillSymlink,
+  linkPaperclipSkillDirectory,
   joinPromptSections,
   ensurePathInEnv,
   refreshPaperclipWorkspaceEnvForExecution,
@@ -203,7 +204,7 @@ async function buildGeminiSkillsDir(
   for (const entry of availableEntries) {
     if (!desiredNames.has(entry.key)) continue;
     if (isPaperclipSkillSourceMissing(entry)) continue;
-    await fs.symlink(entry.source, path.join(target, entry.runtimeName));
+    await linkPaperclipSkillDirectory(entry.source, path.join(target, entry.runtimeName));
   }
   return target;
 }
@@ -607,7 +608,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       if (resumeSessionId) args.push("--resume", resumeSessionId);
       if (model && model !== DEFAULT_GEMINI_LOCAL_MODEL) args.push("--model", model);
       args.push("--approval-mode", "yolo");
-      args.push("--sandbox=none"); // Always disable sandbox to prevent FatalSandboxError
+      args.push(sandbox ? "--sandbox" : "--sandbox=none");
       if (extraArgs.length > 0) args.push(...extraArgs);
       args.push("--prompt", prompt);
       return args;

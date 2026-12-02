@@ -205,6 +205,7 @@ describe("gemini remote execution", () => {
     const call = runChildProcess.mock.calls[0] as unknown as
       | [string, string, string[], { env: Record<string, string>; remoteExecution?: { remoteCwd: string } | null }]
       | undefined;
+    expect(call?.[2]).toContain("--sandbox=none");
     expect(call?.[3].env.PAPERCLIP_WORKSPACE_CWD).toBe(managedRemoteWorkspace);
     expect(JSON.parse(call?.[3].env.PAPERCLIP_WORKSPACES_JSON ?? "[]")).toEqual([
       {
@@ -282,6 +283,7 @@ describe("gemini remote execution", () => {
         // and this test covers the CLI lane's managed-HOME auth flow.
         engine: "cli",
         command: "gemini",
+        sandbox: true,
         env: { GEMINI_API_KEY: "test-key" },
       },
       context: {
@@ -303,6 +305,9 @@ describe("gemini remote execution", () => {
     const runnerScripts = runnerExecute.mock.calls.map(
       (call) => `${call[0].command} ${(call[0].args ?? []).join(" ")}`,
     );
+    const geminiArgs = runnerExecute.mock.calls.find(([input]) => input.command === "gemini")?.[0].args;
+    expect(geminiArgs).toContain("--sandbox");
+    expect(geminiArgs).not.toContain("--sandbox=none");
     const settingsWrite = runnerScripts.find((script) => script.includes(".gemini/settings.json"));
     expect(settingsWrite).toBeDefined();
     expect(settingsWrite).toContain("gemini-api-key");
