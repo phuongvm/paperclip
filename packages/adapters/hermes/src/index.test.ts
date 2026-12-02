@@ -205,3 +205,72 @@ test("Hermes syncSkills honors process.env.HERMES_HOME when config.env is unset"
     await fs.rm(runtimeDir, { recursive: true, force: true });
   }
 });
+
+test("Hermes syncSkills skips and unlinks quarantined Paperclip companion skills", async () => {
+  const prevManifest = process.env.HERMES_SKILL_QUARANTINE_MANIFEST;
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-quarantine-"));
+  try {
+    const srcRoot = path.join(home, "runtime-skills");
+    const coreSrc = path.join(srcRoot, "paperclip");
+    const complainSrc = path.join(srcRoot, "complain");
+    const boardSrc = path.join(srcRoot, "paperclip-board");
+    for (const dir of [coreSrc, complainSrc, boardSrc]) {
+      await fs.mkdir(dir, { recursive: true });
+      await fs.writeFile(path.join(dir, "SKILL.md"), `# ${path.basename(dir)}\n`, "utf8");
+    }
+
+    const manifestPath = path.join(home, "quarantine_manifest.json");
+    await fs.writeFile(
+      manifestPath,
+      JSON.stringify({
+        entries: [
+          {
+            source_path: path.join(home, ".hermes", "skills", "complain", "SKILL.md"),
+            quarantine_path: "O:/quarantine/paperclip-companions/complain/SKILL.md",
+          },
+          {
+            source_path: path.join(home, ".hermes", "skills", "paperclip-board", "SKILL.md"),
+            quarantine_path: "O:/quarantine/paperclip-companions/paperclip-board/SKILL.md",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    process.env.HERMES_SKILL_QUARANTINE_MANIFEST = manifestPath;
+
+    // Pre-create an existing Paperclip-owned link for paperclip-board to verify reconcile removes it.
+    const existingBoardTarget = path.join(home, ".hermes", "skills", "paperclip-board");
+    await fs.mkdir(path.dirname(existingBoardTarget), { recursive: true });
+    try {
+      await fs.symlink(boardSrc, existingBoardTarget, "dir");
+    } catch (error) {
+      if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
+      await fs.symlink(path.resolve(boardSrc), existingBoardTarget, "junction");
+    }
+
+    const adapter = createServerAdapter();
+    const snapshot = await adapter.syncSkills?.({
+      adapterType: "hermes_local",
+      agentId: "11111111-1111-4111-8111-111111111111",
+      companyId: "22222222-2222-4222-8222-222222222222",
+      config: {
+        env: { HOME: home },
+        paperclipRuntimeSkills: [
+          { key: "paperclipai/paperclip/paperclip", runtimeName: "paperclip", source: coreSrc },
+          { key: "paperclipai/paperclip/complain", runtimeName: "complain", source: complainSrc },
+          { key: "paperclipai/paperclip/paperclip-board", runtimeName: "paperclip-board", source: boardSrc },
+        ],
+        paperclipSkillSync: { desiredSkills: ["paperclipai/paperclip/paperclip-board"] },
+      },
+    }, ["paperclipai/paperclip/paperclip-board"]);
+
+    expect(snapshot?.desiredSkills).toEqual(["paperclipai/paperclip/paperclip"]);
+    expect((await fs.lstat(path.join(home, ".hermes", "skills", "paperclip"))).isSymbolicLink()).toBe(true);
+    await expect(fs.lstat(path.join(home, ".hermes", "skills", "complain"))).rejects.toThrow();
+    await expect(fs.lstat(path.join(home, ".hermes", "skills", "paperclip-board"))).rejects.toThrow();
+  } finally {
+    if (prevManifest === undefined) delete process.env.HERMES_SKILL_QUARANTINE_MANIFEST;
+    else process.env.HERMES_SKILL_QUARANTINE_MANIFEST = prevManifest;
+    await fs.rm(home, { recursive: true, force: true });
+  }
+});
