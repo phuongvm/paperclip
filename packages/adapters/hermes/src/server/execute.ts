@@ -19,7 +19,16 @@
  */
 
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+
+/**
+ * Prompts longer than this threshold are written to a temporary UTF-8 file and
+ * passed via `hermes chat --query-file <path>` so Windows CreateProcessW
+ * (32 KB) / cmd.exe (8 KB) and Linux MAX_ARG_STRLEN (128 KB) limits never fail
+ * with `spawn ENAMETOOLONG` / `E2BIG`.
+ */
+export const HERMES_INLINE_QUERY_MAX_CHARS = 4_096;
 
 import type {
   AdapterExecutionContext,
@@ -460,7 +469,16 @@ export async function execute(
   // ── Build command args ─────────────────────────────────────────────────
   // Use -Q (quiet) to get clean output: just response + session_id line
   const useQuiet = cfgBoolean(config.quiet) === true; // default false
-  const args: string[] = ["chat", "-q", prompt];
+  let queryTempDir: string | null = null;
+  let args: string[];
+  if (prompt.length > HERMES_INLINE_QUERY_MAX_CHARS) {
+    queryTempDir = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-hermes-query-"));
+    const queryFilePath = path.join(queryTempDir, "prompt.txt");
+    await fs.writeFile(queryFilePath, prompt, "utf-8");
+    args = ["chat", "--query-file", queryFilePath];
+  } else {
+    args = ["chat", "-q", prompt];
+  }
   if (useQuiet) args.push("-Q");
 
   if (model) {
@@ -556,6 +574,12 @@ export async function execute(
     "stdout",
     `[hermes] Starting Hermes Agent (model=${model}, provider=${resolvedProvider} [${resolvedFrom}], timeout=${timeoutSec}s${maxTurns ? `, max_turns=${maxTurns}` : ""})\n`,
   );
+  if (queryTempDir) {
+    await ctx.onLog(
+      "stdout",
+      `[hermes] Passing oversized prompt (${prompt.length} chars) via --query-file to avoid OS argv limits.\n`,
+    );
+  }
   if (sessionId) {
     await ctx.onLog(
       "stdout",
@@ -587,14 +611,21 @@ export async function execute(
     return ctx.onLog(stream, chunk);
   };
 
-  const result = await runChildProcess(ctx.runId, hermesCmd, args, {
-    cwd,
-    env,
-    timeoutSec,
-    graceSec,
-    onLog: wrappedOnLog,
-    onSpawn: ctx.onSpawn,
-  });
+  let result;
+  try {
+    result = await runChildProcess(ctx.runId, hermesCmd, args, {
+      cwd,
+      env,
+      timeoutSec,
+      graceSec,
+      onLog: wrappedOnLog,
+      onSpawn: ctx.onSpawn,
+    });
+  } finally {
+    if (queryTempDir) {
+      await fs.rm(queryTempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
 
   // ── Parse output ───────────────────────────────────────────────────────
   const parsed = parseHermesOutput(result.stdout || "", result.stderr || "");

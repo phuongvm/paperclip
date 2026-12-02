@@ -231,4 +231,60 @@ describe("hermes_local execute provider authorization, pinning, and -m auto omis
       expect(combinedLogs).not.toContain("Bearer");
     },
   );
+
+  it("passes oversized prompts via --query-file and cleans up the temp file after execution", async () => {
+    const { readFile, stat } = await import("node:fs/promises");
+    const bigBody = `Tiếng Việt UTF-8 "quoted" \`backtick\` ${( "A".repeat(40_000) )}`;
+    let capturedQueryPath: string | null = null;
+    let capturedContent: string | null = null;
+
+    vi.mocked(serverUtils.runChildProcess).mockImplementationOnce(async (_runId, _cmd, args) => {
+      const qfIdx = args.indexOf("--query-file");
+      expect(qfIdx).toBeGreaterThanOrEqual(0);
+      expect(args).not.toContain("-q");
+      capturedQueryPath = args[qfIdx + 1]!;
+      capturedContent = await readFile(capturedQueryPath, "utf-8");
+      return {
+        exitCode: 0,
+        signal: null,
+        timedOut: false,
+        stdout: "ok\nsession_id: sess-big-1\n",
+        stderr: "",
+        pid: 123,
+        startedAt: new Date().toISOString(),
+      };
+    });
+
+    const { ctx } = makeExecCtx({
+      provider: "ai-router",
+      model: "cb-gemini-flash-high",
+      promptTemplate: bigBody,
+    });
+    const result = await execute(ctx as any);
+    expect(result.exitCode).toBe(0);
+    expect(capturedQueryPath).toBeTruthy();
+    expect(capturedContent).toContain(bigBody);
+    await expect(stat(capturedQueryPath!)).rejects.toThrow();
+  });
+
+  it("cleans up --query-file temp directory even when runChildProcess rejects", async () => {
+    const { stat } = await import("node:fs/promises");
+    const bigBody = "B".repeat(10_000);
+    let capturedQueryPath: string | null = null;
+
+    vi.mocked(serverUtils.runChildProcess).mockImplementationOnce(async (_runId, _cmd, args) => {
+      const qfIdx = args.indexOf("--query-file");
+      capturedQueryPath = args[qfIdx + 1]!;
+      throw new Error("simulated spawn failure");
+    });
+
+    const { ctx } = makeExecCtx({
+      provider: "ai-router",
+      model: "cb-gemini-flash-high",
+      promptTemplate: bigBody,
+    });
+    await expect(execute(ctx as any)).rejects.toThrow("simulated spawn failure");
+    expect(capturedQueryPath).toBeTruthy();
+    await expect(stat(capturedQueryPath!)).rejects.toThrow();
+  });
 });
