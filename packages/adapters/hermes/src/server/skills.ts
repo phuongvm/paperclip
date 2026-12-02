@@ -122,6 +122,77 @@ async function buildSkillEntry(
   };
 }
 
+function normalizeSkillName(name: string | null | undefined): string {
+  return (name ?? "").trim().toLowerCase();
+}
+
+function entryMatchesQuarantine(
+  entry: { key: string; runtimeName?: string | null },
+  quarantinedNames: Set<string>,
+): boolean {
+  if (quarantinedNames.size === 0) return false;
+  const runtimeName = normalizeSkillName(entry.runtimeName);
+  if (runtimeName && quarantinedNames.has(runtimeName)) return true;
+  const keySlug = normalizeSkillName(entry.key.split("/").pop());
+  return Boolean(keySlug && quarantinedNames.has(keySlug));
+}
+
+function normalizeComparablePath(targetPath: string | null | undefined): string | null {
+  if (!targetPath) return null;
+  const stripped = targetPath.replace(/^\\\\\?\\/, "");
+  const resolved = path.resolve(stripped);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+async function readQuarantinedSkillNames(hermesHome: string): Promise<Set<string>> {
+  const names = new Set<string>();
+  const envList = process.env.HERMES_QUARANTINED_SKILLS;
+  if (envList) {
+    for (const item of envList.split(/[,;\s]+/)) {
+      const n = normalizeSkillName(item);
+      if (n) names.add(n);
+    }
+  }
+
+  const candidateFiles = [
+    process.env.HERMES_SKILL_QUARANTINE_MANIFEST?.trim(),
+    path.join(hermesHome, "quarantine", "paperclip-quarantined-skills.json"),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const filePath of candidateFiles) {
+    try {
+      const raw = await fs.readFile(filePath, "utf8");
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, "")) as Record<string, unknown>;
+      const list = parsed.quarantined_skills;
+      if (Array.isArray(list)) {
+        for (const item of list) {
+          if (typeof item === "string") {
+            const n = normalizeSkillName(item);
+            if (n) names.add(n);
+          }
+        }
+      }
+      const entries = parsed.entries;
+      if (Array.isArray(entries)) {
+        for (const entry of entries) {
+          if (!entry || typeof entry !== "object") continue;
+          const qpath = String((entry as Record<string, unknown>).quarantine_path ?? "").replace(/\\/g, "/");
+          const marker = "/paperclip-companions/";
+          const idx = qpath.indexOf(marker);
+          if (idx >= 0) {
+            const comp = qpath.slice(idx + marker.length).split("/")[0];
+            const n = normalizeSkillName(comp);
+            if (n) names.add(n);
+          }
+        }
+      }
+    } catch {
+      // Optional file or absent manifest: ignore safely.
+    }
+  }
+  return names;
+}
+
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
@@ -129,12 +200,19 @@ async function buildSkillEntry(
 async function buildHermesSkillSnapshot(config: Record<string, unknown>): Promise<AdapterSkillSnapshot> {
   const home = resolveHermesHome(config);
   const hermesSkillsHome = path.join(home, "skills");
+  const quarantinedNames = await readQuarantinedSkillNames(home);
 
   // 1. Scan Paperclip-managed skills (bundled with the adapter)
   const paperclipEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
-  const desiredSkills = resolveLegacyPaperclipDesiredSkillNames(config, paperclipEntries);
-  const desiredSet = new Set(desiredSkills);
+  const rawDesiredSkills = resolveLegacyPaperclipDesiredSkillNames(config, paperclipEntries);
   const availableByKey = new Map(paperclipEntries.map((e) => [e.key, e]));
+  const desiredSkills = rawDesiredSkills.filter((key) => {
+    const entry = availableByKey.get(key);
+    if (entry) return !entryMatchesQuarantine(entry, quarantinedNames);
+    const slug = normalizeSkillName(key.split("/").pop());
+    return !(slug && quarantinedNames.has(slug));
+  });
+  const desiredSet = new Set(desiredSkills);
 
   // 2. Scan Hermes's own skills from ~/.hermes/skills/
   const hermesSkillEntries = await scanHermesSkills(hermesSkillsHome);
@@ -146,6 +224,7 @@ async function buildHermesSkillSnapshot(config: Record<string, unknown>): Promis
 
   // Paperclip-managed skills
   for (const entry of paperclipEntries) {
+    if (entryMatchesQuarantine(entry, quarantinedNames)) continue;
     const desired = desiredSet.has(entry.key);
     entries.push({
       key: entry.key,
@@ -213,28 +292,37 @@ export async function reconcileHermesPaperclipSkills(
   config: Record<string, unknown>,
   requestedDesiredSkills?: string[],
 ): Promise<string[]> {
+  const hermesHome = resolveHermesHome(config);
+  const quarantinedNames = await readQuarantinedSkillNames(hermesHome);
   const availableEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
-  const desiredSkills = requestedDesiredSkills
+  const rawDesiredSkills = requestedDesiredSkills
     ? Array.from(new Set([
         ...resolveLegacyPaperclipDesiredSkillNames({}, availableEntries),
         ...requestedDesiredSkills,
       ]))
     : resolveLegacyPaperclipDesiredSkillNames(config, availableEntries);
+  const availableByKey = new Map(availableEntries.map((entry) => [entry.key, entry]));
+  const desiredSkills = rawDesiredSkills.filter((key) => {
+    const entry = availableByKey.get(key);
+    if (entry) return !entryMatchesQuarantine(entry, quarantinedNames);
+    const slug = normalizeSkillName(key.split("/").pop());
+    return !(slug && quarantinedNames.has(slug));
+  });
   const desiredSet = new Set(desiredSkills);
-  const skillsHome = path.join(resolveHermesHome(config), "skills");
+  const skillsHome = path.join(hermesHome, "skills");
   await fs.mkdir(skillsHome, { recursive: true });
   const installed = await readInstalledSkillTargets(skillsHome);
   const availableByRuntimeName = new Map(availableEntries.map((entry) => [entry.runtimeName, entry]));
 
   for (const entry of availableEntries) {
-    if (!desiredSet.has(entry.key) || isPaperclipSkillSourceMissing(entry)) continue;
+    if (!desiredSet.has(entry.key) || entryMatchesQuarantine(entry, quarantinedNames) || isPaperclipSkillSourceMissing(entry)) continue;
     const target = path.join(skillsHome, entry.runtimeName);
     await ensurePaperclipSkillSymlink(entry.source, target);
     const linkedSource = await fs.readlink(target).catch(() => null);
     const resolvedSource = linkedSource
       ? path.resolve(path.dirname(target), linkedSource)
       : null;
-    if (resolvedSource !== path.resolve(entry.source)) {
+    if (normalizeComparablePath(resolvedSource) !== normalizeComparablePath(entry.source)) {
       throw new Error(
         `Cannot reconcile Hermes skill "${entry.key}" because ${target} is occupied by another installation.`,
       );
@@ -243,8 +331,12 @@ export async function reconcileHermesPaperclipSkills(
 
   for (const [name, installedEntry] of installed.entries()) {
     const available = availableByRuntimeName.get(name);
-    if (!available || desiredSet.has(available.key)) continue;
-    if (installedEntry.targetPath !== available.source) continue;
+    const isQuarantined = available
+      ? entryMatchesQuarantine(available, quarantinedNames)
+      : quarantinedNames.has(normalizeSkillName(name));
+    if (!available) continue;
+    if (desiredSet.has(available.key) && !isQuarantined) continue;
+    if (normalizeComparablePath(installedEntry.targetPath) !== normalizeComparablePath(available.source)) continue;
     await fs.unlink(path.join(skillsHome, name)).catch(() => {});
   }
 
