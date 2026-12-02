@@ -594,26 +594,32 @@ export function assertSyncOperationsConfined(
   operations: SandboxSyncOperation[],
   roots: { sourceRoots: readonly string[]; targetRoots: readonly string[]; hostSide?: "source" | "target" },
 ): void {
+  const isWindowsDrivePath = (value: string): boolean => /^[A-Za-z]:[\\/]/.test(value);
   const normalizeWindowsHostPath = (value: string): string | undefined => {
-    if (!/^[A-Za-z]:[\\/]/.test(value)) return undefined;
+    if (!isWindowsDrivePath(value)) return undefined;
     if (value.slice(3).split(/[\\/]/).some((part) =>
       /[\u0000-\u001f:]/.test(part) || /[. ]$/.test(part)
       || /^(?:CON|PRN|AUX|NUL|COM[1-9¹²³]|LPT[1-9¹²³]) *(?:\.|$)/i.test(part))) return undefined;
     return path.win32.normalize(value);
   };
   const confine = (candidate: string, allowed: readonly string[], label: "source" | "target"): void => {
-    const windowsHost = roots.hostSide === label && process.platform === "win32";
+    const windowsHost = process.platform === "win32" && (
+      roots.hostSide === label
+      || (allowed.length > 0 && allowed.every((root) => isWindowsDrivePath(root)))
+    );
     const normalize = windowsHost ? normalizeWindowsHostPath : path.posix.normalize;
     const separator = windowsHost ? "\\" : "/";
     const normalized = normalize(candidate);
     if (normalized === undefined || (!windowsHost && !path.posix.isAbsolute(normalized))) {
       throw new Error(`sync operation ${label} path is not a confined absolute path: ${candidate}`);
     }
+    const cmpCandidate = windowsHost ? normalized.toLowerCase() : normalized;
     const within = allowed.some((root) => {
       const normalizedRoot = normalize(root);
       if (normalizedRoot === undefined) return false;
-      const prefix = normalizedRoot.endsWith(separator) ? normalizedRoot : `${normalizedRoot}${separator}`;
-      return normalized === normalizedRoot || normalized.startsWith(prefix);
+      const cmpRoot = windowsHost ? normalizedRoot.toLowerCase() : normalizedRoot;
+      const prefix = cmpRoot.endsWith(separator) ? cmpRoot : `${cmpRoot}${separator}`;
+      return cmpCandidate === cmpRoot || cmpCandidate.startsWith(prefix);
     });
     if (!within) {
       throw new Error(`sync operation ${label} path escapes its confinement root: ${candidate}`);

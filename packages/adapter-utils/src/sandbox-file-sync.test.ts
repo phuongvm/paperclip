@@ -468,6 +468,19 @@ describe("assertSyncOperationsConfined", () => {
     expect(() => assertSyncOperationsConfined(op(archive, "C:\\paperclip\\staging\\workspace.tar"), outbound)).toThrow();
   });
 
+  it.skipIf(process.platform !== "win32")("accepts confined Windows paths when the target root itself is Windows drive-qualified", () => {
+    const hostRoot = "C:\\paperclip\\staging";
+    const remoteRoot = "O:\\temp\\remote-workspace/.paperclip-runtime/gemini_local";
+    const archive = `${hostRoot}\\workspace.tar`;
+    const inbound = { sourceRoots: [hostRoot], targetRoots: [remoteRoot], hostSide: "source" } as const;
+
+    expect(() => assertSyncOperationsConfined(op(`${remoteRoot}/workspace-upload.tar`, archive), inbound)).not.toThrow();
+    expect(() => assertSyncOperationsConfined(op("o:\\temp\\remote-workspace\\.paperclip-runtime\\gemini_local\\workspace-upload.tar", archive), inbound)).not.toThrow();
+    expect(() => assertSyncOperationsConfined(op("O:\\temp\\other\\workspace-upload.tar", archive), inbound)).toThrow(/escapes its confinement root/);
+    expect(() => assertSyncOperationsConfined(op(`${remoteRoot}\\..\\escape.tar`, archive), inbound)).toThrow(/confined absolute path/);
+    expect(() => assertSyncOperationsConfined(op(`${remoteRoot}\\NUL`, archive), inbound)).toThrow(/confined absolute path/);
+  });
+
   it.skipIf(process.platform !== "win32")("rejects reserved Windows device names on the host side", () => {
     const root = "C:\\paperclip\\staging";
     expect(() => assertSyncOperationsConfined(op("/remote/ws/archive", `${root}\\NUL`), {
