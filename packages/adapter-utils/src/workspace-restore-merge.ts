@@ -598,9 +598,40 @@ async function withCanonicalDirectoryMergeLock<T>(
   }
 }
 
-async function copySnapshotEntry(sourceDir: string, targetDir: string, relative: string, entry: SnapshotEntry): Promise<void> {
+async function directoryContainsExcludedEntry(directory: string, relative: string, exclude: readonly string[]): Promise<boolean> {
+  if (exclude.length === 0) return false;
+  const entries = await fs.readdir(directory, { withFileTypes: true }).catch((error: unknown) => {
+    if (isVanishedEntry(error)) return null;
+    throw error;
+  });
+  if (!entries) return false;
+  for (const entry of entries) {
+    const child = path.posix.join(relative, entry.name);
+    if (shouldExcludePath(child, exclude)) return true;
+    if (entry.isDirectory() && await directoryContainsExcludedEntry(path.join(directory, entry.name), child, exclude)) return true;
+  }
+  return false;
+}
+
+async function replacementWouldDiscardExcludedEntry(targetPath: string, relative: string, exclude: readonly string[]): Promise<boolean> {
+  const existing = await fs.lstat(targetPath).catch(() => null);
+  if (!existing?.isDirectory()) return false;
+  if (!(await directoryContainsExcludedEntry(targetPath, relative, exclude))) return false;
+  console.warn(`workspace restore: skipped replacing ${relative} because it contains paths excluded from the restored snapshot`);
+  return true;
+}
+
+async function copySnapshotEntry(
+  sourceDir: string,
+  targetDir: string,
+  relative: string,
+  entry: SnapshotEntry,
+  exclude: readonly string[],
+): Promise<void> {
   const sourcePath = path.join(sourceDir, relative);
   const targetPath = path.join(targetDir, relative);
+
+  if (entry.kind !== "dir" && await replacementWouldDiscardExcludedEntry(targetPath, relative, exclude)) return;
 
   if (entry.kind === "dir") {
     const existing = await fs.lstat(targetPath).catch(() => null);
@@ -627,9 +658,16 @@ async function copySnapshotEntry(sourceDir: string, targetDir: string, relative:
     await fs.copyFile(sourcePath, temporary, fsConstants.COPYFILE_FICLONE).catch(async () => {
       await fs.copyFile(sourcePath, temporary);
     });
-    await fs.chmod(temporary, entry.mode);
-    const file = await fs.open(temporary, "r");
-    try { await file.sync(); } finally { await file.close(); }
+    if (process.platform === "win32") {
+      await fs.chmod(temporary, 0o600);
+      const file = await fs.open(temporary, "r+");
+      try { await file.sync(); } finally { await file.close(); }
+      await fs.chmod(temporary, entry.mode);
+    } else {
+      await fs.chmod(temporary, entry.mode);
+      const file = await fs.open(temporary, "r");
+      try { await file.sync(); } finally { await file.close(); }
+    }
     const existing = await fs.lstat(targetPath).catch(() => null);
     if (existing?.isDirectory()) await fs.rm(targetPath, { recursive: true, force: true });
     await fs.rename(temporary, targetPath);
@@ -797,7 +835,7 @@ export async function mergeDirectoryWithBaseline(input: {
         }
         for (const [relative, entry] of orderedEntries(source)) {
           if (!entriesMatch(input.baseline.entries.get(relative), entry) &&
-              !(input.conflictPolicy === "reject" && entriesMatch(current.entries.get(relative), entry))) await copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry);
+              !(input.conflictPolicy === "reject" && entriesMatch(current.entries.get(relative), entry))) await copySnapshotEntry(input.sourceDir, canonicalTargetDir, relative, entry, input.baseline.exclude);
         }
         await input.afterApply?.();
       } finally { await disposeDirectorySnapshot(current); }

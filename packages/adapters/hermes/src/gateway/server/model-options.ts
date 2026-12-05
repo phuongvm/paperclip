@@ -51,6 +51,7 @@ export type GatewayCatalogFailure = {
     | "invalid_target"
     | "insecure_transport";
   status?: number;
+  redirected?: boolean;
   error?: unknown;
   body?: unknown;
   retryAfter?: string | null;
@@ -261,6 +262,7 @@ export async function fetchGatewayModelOptionsCatalog(input: {
           ok: false,
           reason,
           status: response.status,
+          redirected: response.redirected,
           body,
           retryAfter: response.headers.get("retry-after"),
         },

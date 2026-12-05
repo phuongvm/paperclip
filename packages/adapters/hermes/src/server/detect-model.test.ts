@@ -249,6 +249,35 @@ test("testEnvironment resolves HERMES_HOME config.yaml key_env and .env without 
   }
 });
 
+test.each([
+  ["http://localhost:11434", "llama3.2", true],
+  ["http://[::1]:11434/v1", "llama3.2", true],
+  ["https://api.example.com/v1", "llama3.2", false],
+  ["http://localhost:11434", "gpt-4", false],
+  ["http://192.168.1.50:11434", "llama3.2", false],
+  ["http://127.0.0.1:11434/v1", "llama3.2", true],
+  ["http://notlocalhost:11434", "llama3.2", false],
+  ["ftp://127.0.0.1:21", "llama3.2", false],
+])("testEnvironment keyless endpoint policy for %s with model %s", async (baseUrl, model, keyless) => {
+  await withHermesHomeConfig([
+    "model:",
+    "  default: llama3.2",
+    "  provider: ollama",
+    `  base_url: ${baseUrl}`,
+  ], async () => {
+    const result = await testEnvironment({
+      companyId: "company-test",
+      adapterType: "hermes_local",
+      config: { hermesCommand: process.execPath, model },
+    });
+
+    const codes = result.checks.map((check) => check.code);
+    expect(codes.includes("hermes_no_api_keys")).toBe(!keyless);
+    expect(codes.includes("hermes_local_endpoint_no_api_key")).toBe(keyless);
+    if (keyless) expect(result.status).toBe("pass");
+  });
+});
+
 const ROUTER_CONFIG_YAML = [
   "model:",
   "  default: cb-gemini-flash-high",

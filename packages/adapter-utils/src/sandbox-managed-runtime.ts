@@ -6,6 +6,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   constants as fsConstants,
   createReadStream,
+  existsSync,
   promises as fs,
 } from "node:fs";
 import os from "node:os";
@@ -939,8 +940,23 @@ async function persistDurableSeedArchive(input: {
   }
 }
 
+export function resolveHostTarCommand(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+  fileExists: (candidate: string) => boolean = existsSync,
+): string {
+  if (platform === "win32") {
+    const systemRoot = env.SystemRoot || env.SYSTEMROOT || "C:\\Windows";
+    const systemTar = path.win32.join(systemRoot, "System32", "tar.exe");
+    if (fileExists(systemTar)) {
+      return systemTar;
+    }
+  }
+  return "tar";
+}
+
 async function execTar(args: string[]): Promise<void> {
-  await execFile("tar", args, {
+  await execFile(resolveHostTarCommand(), args, {
     env: {
       ...process.env,
       COPYFILE_DISABLE: "1",

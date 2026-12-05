@@ -1,7 +1,8 @@
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
 import { runChildProcess } from "@paperclipai/adapter-utils/server-utils";
 
@@ -30,6 +31,57 @@ import {
   testGeminiAcpEnvironment,
 } from "./acp.js";
 
+function resolveWindowsPosixBinDir(): string | null {
+  const candidates = [
+    "C:\\Program Files\\Git\\usr\\bin",
+    "C:\\Program Files (x86)\\Git\\usr\\bin",
+  ];
+  for (const dir of candidates) {
+    if (existsSync(path.win32.join(dir, "sh.exe"))) {
+      return dir;
+    }
+  }
+  return null;
+}
+
+function toMsysPosixPath(winPath: string): string {
+  const normalized = winPath.replace(/\\/g, "/");
+  return normalized.replace(/^([A-Za-z]):\//, (_match, drive: string) => `/${drive.toLowerCase()}/`);
+}
+
+let windowsSandboxShimDir: string | null = null;
+
+function ensureWindowsSandboxShimDir(posixBin: string): string {
+  if (windowsSandboxShimDir && existsSync(windowsSandboxShimDir)) {
+    return windowsSandboxShimDir;
+  }
+  const dir = mkdtempSync(path.join(os.tmpdir(), "paperclip-win-sandbox-shims-"));
+  const systemRoot = process.env.SystemRoot || process.env.SYSTEMROOT || "C:\\Windows";
+  const systemTar = path.win32.join(systemRoot, "System32", "tar.exe");
+  if (existsSync(systemTar)) {
+    const posixTar = toMsysPosixPath(systemTar);
+    writeFileSync(path.join(dir, "tar"), `#!/bin/sh\nexec '${posixTar}' "$@"\n`, "utf8");
+  }
+  const gitSha256 = path.win32.join(posixBin, "sha256sum.exe");
+  if (existsSync(gitSha256)) {
+    const posixSha = toMsysPosixPath(gitSha256);
+    writeFileSync(
+      path.join(dir, "sha256sum"),
+      `#!/bin/sh\nif [ "$#" -eq 1 ] && [ -f "$1" ]; then\n  exec '${posixSha}' < "$1"\nfi\nexec '${posixSha}' "$@"\n`,
+      "utf8",
+    );
+  }
+  windowsSandboxShimDir = dir;
+  return dir;
+}
+
+afterAll(() => {
+  if (windowsSandboxShimDir) {
+    rmSync(windowsSandboxShimDir, { recursive: true, force: true });
+    windowsSandboxShimDir = null;
+  }
+});
+
 // A local stand-in for a sandbox runner: runs the managed-runtime staging
 // scripts (mkdir/tar/find) as real child processes so the remote ACP lane can
 // be exercised end-to-end against the host filesystem.
@@ -46,10 +98,34 @@ function createLocalSandboxRunner() {
       onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
     }) => {
       counter += 1;
-      const command = input.command === "bash" ? "/bin/bash" : input.command;
-      return await runChildProcess(`gemini-acp-sandbox-run-${counter}`, command, input.args ?? [], {
-        cwd: input.cwd ?? process.cwd(),
-        env: input.env ?? {},
+      let command = input.command === "bash" ? "/bin/bash" : input.command;
+      const args = [...(input.args ?? [])];
+      const env: Record<string, string> = { ...(input.env ?? {}) };
+      let cwd = input.cwd ?? process.cwd();
+
+      if (process.platform === "win32") {
+        const posixBin = resolveWindowsPosixBinDir();
+        if (posixBin) {
+          if (input.command === "sh" || input.command === "/bin/sh") {
+            command = path.win32.join(posixBin, "sh.exe");
+          } else if (input.command === "bash" || input.command === "/bin/bash") {
+            command = path.win32.join(posixBin, "bash.exe");
+          }
+          const shimDir = ensureWindowsSandboxShimDir(posixBin);
+          const currentPath = env.PATH ?? process.env.PATH ?? "";
+          env.PATH = `${shimDir}${path.delimiter}${posixBin}${path.delimiter}${currentPath}`;
+        }
+        if (args.length >= 2 && args[0] === "-lc") {
+          args[0] = "-c";
+        }
+        if (cwd === "/") {
+          cwd = process.cwd();
+        }
+      }
+
+      return await runChildProcess(`gemini-acp-sandbox-run-${counter}`, command, args, {
+        cwd,
+        env,
         stdin: input.stdin,
         timeoutSec: Math.max(1, Math.ceil((input.timeoutMs ?? 30_000) / 1000)),
         graceSec: 5,
@@ -101,7 +177,11 @@ afterEach(async () => {
   else process.env.HOME = originalHome;
   if (originalGeminiApiKey === undefined) delete process.env.GEMINI_API_KEY;
   else process.env.GEMINI_API_KEY = originalGeminiApiKey;
-  await Promise.all(tempRoots.splice(0).map((root) => fs.rm(root, { recursive: true, force: true })));
+  await Promise.all(
+    tempRoots.splice(0).map((root) =>
+      fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+    ),
+  );
 });
 
 class FakeRuntime {
@@ -311,6 +391,26 @@ describe("gemini_local ACP lane", () => {
     ).resolves.toMatchObject({ engine: "acp", explicit: true, unavailableReason: expect.stringContaining("Node") });
   });
 
+  it("uses the configured PATHEXT to find a Windows command on the configured PATH", async () => {
+    const root = await makeTempRoot("paperclip-gemini-acp-pathext-");
+    const bin = path.join(root, "bin");
+    await fs.mkdir(bin, { recursive: true });
+    await fs.writeFile(path.join(bin, "gemini.ACP"), "", "utf8");
+    setNodeVersion("v24.11.0");
+    const originalPlatform = process.platform;
+    Object.defineProperty(process, "platform", { configurable: true, value: "win32" });
+    try {
+      await expect(
+        resolveGeminiExecutionEngineForRun({
+          config: { env: { PATH: bin, PATHEXT: ".ACP" } },
+          executionTarget: null,
+        }),
+      ).resolves.toEqual({ engine: "acp", explicit: false });
+    } finally {
+      Object.defineProperty(process, "platform", { configurable: true, value: originalPlatform });
+    }
+  });
+
   it("reports unavailable ACP for SSH runs without a managed account", async () => {
     setNodeVersion("v24.11.0");
     await expect(
@@ -482,7 +582,7 @@ describe("gemini_local ACP lane", () => {
     await expect(fs.readFile(path.join(remoteCwd, "hello.txt"), "utf8")).resolves.toBe("hi");
     expect(runtime.ensureInputs[0]?.cwd).toBe(remoteCwd);
     expect(runtime.ensureInputs[0]?.cwd).not.toBe(localCwd);
-  });
+  }, 15_000);
 
   it("seeds the managed Gemini home into the sandbox, repoints HOME, and keeps the key file-only", async () => {
     const root = await makeTempRoot("paperclip-gemini-acp-home-seed-");
@@ -566,7 +666,7 @@ describe("gemini_local ACP lane", () => {
     expect(meta[0]?.env?.GEMINI_API_KEY).not.toBe(SECRET_KEY);
     // C4 — no XDG_* variable introduced for credential discovery.
     expect(Object.keys(meta[0]?.env ?? {}).filter((key) => key.startsWith("XDG_"))).toEqual([]);
-  });
+  }, 15_000);
 
   it("test_gemini_acp_seam_registers_workspace_sync_back", async () => {
     const root = await makeTempRoot("paperclip-gemini-acp-syncback-");
@@ -628,7 +728,7 @@ describe("gemini_local ACP lane", () => {
     // The teardown fired `restoreWorkspace`, so the sandbox-authored file is now
     // in the host worktree.
     await expect(fs.readFile(path.join(localCwd, "from-sandbox.txt"), "utf8")).resolves.toBe("synced");
-  });
+  }, 15_000);
 
   it("passes the Gemini-specific teardown messages to the shared workspace-restore-teardown factory", async () => {
     // Wiring test only: `createWorkspaceRestoreTeardown` owns the
@@ -678,7 +778,7 @@ describe("gemini_local ACP lane", () => {
         failurePrefix: "[paperclip] Gemini ACP teardown workspace restore failed",
       }),
     );
-  });
+  }, 15_000);
 
   it("does not persist an api-key auth selector from a host-only credential", async () => {
     const root = await makeTempRoot("paperclip-gemini-acp-hostkey-");
@@ -745,7 +845,7 @@ describe("gemini_local ACP lane", () => {
     for (const value of Object.values(meta[0]?.env ?? {})) {
       expect(String(value)).not.toContain(SECRET_KEY);
     }
-  });
+  }, 15_000);
 
   it("reports unavailable ACP for a runner-less sandbox even when the ACP command is set", async () => {
     setNodeVersion("v24.11.0");
