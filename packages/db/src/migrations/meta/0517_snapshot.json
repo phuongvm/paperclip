@@ -6311,7 +6311,7 @@
               "nulls": "last"
             },
             {
-              "expression": "date_trunc('milliseconds', coalesce(\"decided_at\", \"updated_at\"), 'UTC') desc",
+              "expression": "(date_trunc('milliseconds', coalesce(\"decided_at\", \"updated_at\") AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') desc",
               "asc": true,
               "isExpression": true,
               "nulls": "last"
@@ -44231,7 +44231,7 @@
               "nulls": "last"
             },
             {
-              "expression": "date_trunc('milliseconds', \"resolved_at\", 'UTC') desc",
+              "expression": "(date_trunc('milliseconds', \"resolved_at\" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') desc",
               "asc": true,
               "isExpression": true,
               "nulls": "last"

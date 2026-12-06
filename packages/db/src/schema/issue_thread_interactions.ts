@@ -81,7 +81,7 @@ export const issueThreadInteractions = pgTable(
     companyResolvedAtIdx: index("issue_thread_interactions_company_resolved_at_idx")
       .on(
         table.companyId,
-        sql`date_trunc('milliseconds', ${table.resolvedAt}, 'UTC') desc`,
+        sql`(date_trunc('milliseconds', ${table.resolvedAt} AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') desc`,
         sql`${table.id} desc`,
       )
       .where(sql`${table.status} <> 'pending' AND ${table.resolvedAt} IS NOT NULL`)

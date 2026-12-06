@@ -29,7 +29,7 @@ export const approvals = pgTable(
     companyHistoryResolvedIdx: index("approvals_company_history_resolved_idx")
       .on(
         table.companyId,
-        sql`date_trunc('milliseconds', coalesce(${table.decidedAt}, ${table.updatedAt}), 'UTC') desc`,
+        sql`(date_trunc('milliseconds', coalesce(${table.decidedAt}, ${table.updatedAt}) AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') desc`,
         sql`${table.id} desc`,
       )
       .where(sql`${table.status} <> 'pending'`)

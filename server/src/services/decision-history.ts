@@ -506,9 +506,9 @@ export function decisionHistoryService(db: Db) {
         const rawInteractionTime = issueThreadInteractions.resolvedAt;
         const rawDecisionTime = sql<Date>`coalesce(${decisions.decidedAt}, ${decisions.updatedAt})`;
         const rawApprovalTime = sql<Date>`coalesce(${approvals.decidedAt}, ${approvals.updatedAt})`;
-        const interactionTime = sql<Date>`date_trunc('milliseconds', ${rawInteractionTime}, 'UTC')`;
-        const decisionTime = sql<Date>`date_trunc('milliseconds', ${rawDecisionTime}, 'UTC')`;
-        const approvalTime = sql<Date>`date_trunc('milliseconds', ${rawApprovalTime}, 'UTC')`;
+        const interactionTime = sql<Date>`(date_trunc('milliseconds', ${rawInteractionTime} AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')`;
+        const decisionTime = sql<Date>`(date_trunc('milliseconds', ${rawDecisionTime} AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')`;
+        const approvalTime = sql<Date>`(date_trunc('milliseconds', ${rawApprovalTime} AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')`;
         const interactionKey = sql<string>`'issue_thread_interaction:' || ${issueThreadInteractions.id}`;
         const decisionKey = sql<string>`'decision:' || ${decisions.id}`;
         const approvalKey = sql<string>`'approval:' || ${approvals.id}`;
