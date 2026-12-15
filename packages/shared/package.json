@@ -53,6 +53,7 @@
   "scripts": {
     "build": "tsc && node -e \"fs.mkdirSync('dist/cliplab', {recursive:true}); fs.copyFileSync('src/cliplab/LICENSE', 'dist/cliplab/LICENSE'); fs.copyFileSync('src/cliplab/PROVENANCE.md', 'dist/cliplab/PROVENANCE.md')\"",
     "clean": "rm -rf dist",
+    "test": "pnpm -w exec vitest run --project @paperclipai/shared",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

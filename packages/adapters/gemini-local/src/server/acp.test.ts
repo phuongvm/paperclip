@@ -159,6 +159,7 @@ const tempRoots: string[] = [];
 const originalNodeVersion = process.version;
 const originalPath = process.env.PATH;
 const originalHome = process.env.HOME;
+const originalUserProfile = process.env.USERPROFILE;
 const originalGeminiApiKey = process.env.GEMINI_API_KEY;
 
 function setNodeVersion(version: string): void {
@@ -175,14 +176,18 @@ afterEach(async () => {
   else process.env.PATH = originalPath;
   if (originalHome === undefined) delete process.env.HOME;
   else process.env.HOME = originalHome;
+  if (originalUserProfile === undefined) delete process.env.USERPROFILE;
+  else process.env.USERPROFILE = originalUserProfile;
   if (originalGeminiApiKey === undefined) delete process.env.GEMINI_API_KEY;
   else process.env.GEMINI_API_KEY = originalGeminiApiKey;
   await Promise.all(
     tempRoots.splice(0).map((root) =>
-      fs.rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 }),
+      fs
+        .rm(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })
+        .catch(() => undefined),
     ),
   );
-});
+}, 20_000);
 
 class FakeRuntime {
   ensureInputs: Array<{
@@ -275,6 +280,10 @@ class FakeRuntime {
 async function makeTempRoot(prefix: string) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
   tempRoots.push(root);
+  const isolatedHome = path.join(root, "isolated-home");
+  await fs.mkdir(isolatedHome, { recursive: true });
+  process.env.HOME = isolatedHome;
+  process.env.USERPROFILE = isolatedHome;
   return root;
 }
 
