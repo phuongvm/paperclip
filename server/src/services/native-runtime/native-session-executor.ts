@@ -147,9 +147,12 @@ import { explainNativeTurnFailure } from "./native-run-failure-explanation.js";
 import { nativeStartupRetryExhaustedAction, nativeStartupRetryWait, planNativeStartupRetry } from "./native-startup-retry.js";
 import { admitUnclaimedNativeBootstrapRetry } from "./native-bootstrap-retry.js";
 import { attemptLaunchesFreshBootstrap, RUNNERD_CONTROL_PLANE_STATE_SCHEMAS, runnerdStateIsIncompleteBootstrap,
-  runnerdStateHasNoProviderTurn, runnerdStateIsOpenedSessionBeforeTurn, runnerdStateIsUnconnectedBootstrap } from "./native-bootstrap-proof.js";
+  runnerdStateHasNoProviderTurn, runnerdStateHasNoTurnCommand, runnerdStateIsOpenedSessionBeforeTurn,
+  runnerdStateIsUnconnectedAuthority, runnerdStateIsUnconnectedBootstrap,
+  type UnconnectedAuthorityIdentity } from "./native-bootstrap-proof.js";
 import { createNativeDeliverableTextObservation } from "./native-deliverable-text.js";
 import { reconcileControllerJournalWithRunner, refreshRetiredWarmOwnerProjection } from "./warm-controller-journal.js";
+import { inspectPluginRunnerCheckpointSettlement, pendingPluginRunnerSuspend } from "./plugin-runner-checkpoint-recovery.js";
 import { createNativeGitHubAccess, type NativeGitHubAccess } from "./native-github-access.js";
 import { resolveGitHubOperationCredentials } from "../github-operation-credentials.js";
 import type { ManagedAiCredentialWritebackBinding } from "../managed-ai-credential-writeback.js";
@@ -158,9 +161,19 @@ import { completeManagedNativeCredentialTurn } from "./managed-native-credential
 import { createLocalNativeQuestionBridge } from "./local-native-question-bridge.js";
 import { createArtifactInstaller, createPluginArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
-import { readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
+import {
+  readRemoteWorkspaceApiFile,
+  readVerifiedRemoteWorkspaceFile,
+  streamRemoteWorkspaceFileToTemp,
+} from "./remote-deliverable-file.js";
 import { nativeCompletionFeedback } from "./native-completion-feedback.js";
-import { hasAcknowledgedNativeLifecycleStopIntent, hasAcknowledgedNativeReassignmentStopIntent, hasAcknowledgedNativeStopIntent, hasAcknowledgedNativeRunStopReceipt } from "../acknowledged-native-stop.js";
+import {
+  hasAcknowledgedNativeGitHubSupersessionStopIntent,
+  hasAcknowledgedNativeLifecycleStopIntent,
+  hasAcknowledgedNativeReassignmentStopIntent,
+  hasAcknowledgedNativeStopIntent,
+  hasAcknowledgedNativeRunStopReceipt,
+} from "../acknowledged-native-stop.js";
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
 import { ANTIGRAVITY_PATCHED_CLOSURE_SHA256, isMissingProviderPackBinaryError, prepareVerifiedRemoteProviderPack, remoteProviderPackEntryRefusal, providerPackProvenanceReuseAllowed, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets, verifiedProviderPackAdmissionReceipt } from "./remote-provider-pack.js";
 import { uploadVerifiedProviderPack } from "./provider-pack-upload.js";
@@ -199,7 +212,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { lstat, readFile, readdir, readlink } from "node:fs/promises";
+import { lstat, readFile, readdir, readlink, stat } from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { NATIVE_CHECKPOINT_HEADER_INSPECTION_MAX_BYTES, loadNativeRunnerCheckpoint, loadNativeRunnerCheckpointHeader, loadNativeUnclaimedBootstrapCheckpoint, nativeRunnerCheckpointPersistence, nativeRunnerCheckpointRemoteBootstrapEvidence, nativeRunnerNeverAuthenticated, nativeRunnerCheckpointRegistration, restoreNativeRunnerCheckpoint } from "./native-runner-checkpoint.js";
@@ -265,6 +278,7 @@ import {
   type NativeSessionGoalControl,
 } from "../../vendor/paperclip-runner/index.js";
 import { adapterExecutionTargetEnablesSandboxDuplexBridge, type AdapterExecutionTarget } from "@paperclipai/adapter-utils/execution-target";
+import { streamDirectoryToSsh, streamFileToSsh } from "@paperclipai/adapter-utils/ssh";
 import { createNativeSshCommandRunner } from "./native-ssh-command-runner.js";
 import { createRemoteAttachmentStager } from "./remote-attachment-staging.js";
 import { createRunnerAttachmentGrant, runnerAttachmentDownloadUrl } from "./runner-attachment-download.js";
@@ -272,6 +286,13 @@ import type { NativeRunnerAttachmentDownload, NativeRunnerAttachmentStage } from
 import { discoverRemoteExecutable, parseRemoteExecutableCandidate } from "./codex-model-fallback.js";
 export { parseRemoteExecutableCandidate } from "./codex-model-fallback.js";
 import type { CommandManagedRuntimeRunner } from "@paperclipai/adapter-utils/command-managed-runtime";
+import {
+  MAX_SANDBOX_SYNC_TIMEOUT_MS,
+  resolveSandboxSyncOptions,
+  sandboxSyncTimeoutMsForBytes,
+  type SandboxSyncOperation,
+  type SandboxSyncOptions,
+} from "@paperclipai/adapter-utils/sandbox-managed-runtime";
 import { readRemoteUserHome } from "./remote-user-home.js";
 import { NativeRunnerIngressAcquisitionError, prepareNativeRemoteRunner, createNativeRunnerExecutionDriver, resolveRemoteRunnerTransportMode, type NativeRunnerAttachmentContext, type RemoteRunnerTransportMode } from "./native-runner-execution-driver.js";
 import { NativeRunnerAttachmentRegistry } from "./native-runner-attachment-contexts.js";
@@ -311,9 +332,10 @@ import { RepeatedToolFailureGuard, ToolCallLoopError, toolCallLoopContinuationKe
 import { lockSourceRecoveryCoordinators } from "./native-source-recovery-ownership.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 import {
-  dispatchToolCallback, recoverToolCallback, toolCallbackOwnedByThisProcess, type SemanticInputAdmission,
+  dispatchToolCallback, recoverToolCallback, toolCallbackRunningInThisProcess, type SemanticInputAdmission,
 } from "../../vendor/paperclip-runner/index.js";
 import { createAssignedMcpTools, getAssignedMcpGateway } from "./assigned-mcp-tools.js";
+import { withToolDiscoveryScope } from "../tool-gateway.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { NativeChatAttachmentReadScope } from "./chat-attachment-read.js";
 import {
@@ -384,11 +406,20 @@ import { currentControllerProcessStamp, currentProcessSpaceHash } from "../contr
 import { proveOwnerGone } from "../owner-proof.js";
 import {
   binaryTargetFromHeader,
+  cachedDirectoryTreeSha256,
   cachedFileSha256,
   execFileBuffered,
-  sha256DirectoryTreeStreamed,
-  sha256FileStreamed,
 } from "./off-loop-file-work.js";
+import {
+  SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT,
+  discoverCachedSshRunner,
+  installCachedSshProviderPack,
+  installCachedSshRunner,
+  isSshCachedProviderPackPath,
+  normalizeSha256Hex,
+  populateCachedSshProviderPack,
+  populateCachedSshRunner,
+} from "./ssh-artifact-cache.js";
 import {
   NativeRunnerOwnershipUnverifiedError,
   isNativeRunnerOwnershipHeld,
@@ -640,6 +671,9 @@ const CODEX_HOME_CHECKPOINT_EXCLUDED_ENTRIES = [
   "auth-refresh.json",
   "auth-refresh.json.tmp",
   ...CODEX_HOME_REDOWNLOADABLE_ENTRIES,
+] as const;
+const CODEX_HOME_REMOTE_BACKUP_EXCLUDED_ENTRIES = [
+  "skills",
 ] as const;
 const OPENCODE_RUNTIME_CHECKPOINT_EXCLUDED_ENTRIES = [
   OPENCODE_ISOLATED_HOMES_DIRECTORY,
@@ -6225,9 +6259,20 @@ async function recoverPluginRunnerCheckpoint(input: {
     if (quarantined) return deny("quarantined_prior_owner_unverified");
     return;
   }
-  const control = record(JSON.parse(readBoundedNativeFile(resolve(root, "control-plane", "control-plane-state.json"),
-    NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8")));
-  if (!isSettledRemoteWarmControlState(control, identity)) return deny("journal_not_settled");
+  const controlPath = resolve(root, "control-plane", "control-plane-state.json");
+  const controlBytes = readBoundedNativeFile(controlPath,
+    NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8");
+  const control = record(JSON.parse(controlBytes));
+  const pendingSuspend = pendingPluginRunnerSuspend(control, identity);
+  if (!isSettledRemoteWarmControlState(control, identity) && !pendingSuspend) return deny("journal_not_settled");
+  const journalUnchanged = () => {
+    try {
+      return readBoundedNativeFile(controlPath,
+        NATIVE_CONTROL_PLANE_STATE_MAX_BYTES, "runner_durable_identity_too_large").toString("utf8") === controlBytes;
+    } catch {
+      return false;
+    }
+  };
   const resumeFrom = await resolvePluginTaskResume(input.db, { companyId: input.execution.binding.companyId,
     leaseId: target.leaseId, priorIdentity: identity, inspectCheckpoint: true });
   let checkpoint: ReturnType<typeof environmentTaskResultSchema.parse>;
@@ -6238,16 +6283,19 @@ async function recoverPluginRunnerCheckpoint(input: {
     // retained session state is no longer available, allow the caller to retire
     // the settled prior root cleanly into a fresh session instead of failing.
     if (!quarantined && isConfirmedStoppedUnavailablePluginCheckpoint(error)) {
+      if (!journalUnchanged()) return deny("journal_changed");
       return { checkpointUnavailable: true };
     }
     throw error;
   }
-  if (checkpoint.kind !== "state" || checkpoint.state.lifecycle !== "suspended" ||
-      !Array.isArray(checkpoint.state.outbox) || checkpoint.state.outbox.length !== 0 ||
-      checkpoint.state.pendingTerminalDelivery != null || checkpoint.state.pendingProviderCleanup != null ||
-      checkpoint.state.warmTransition != null) return deny("checkpoint_not_settled");
+  if (checkpoint.kind !== "state") return deny("checkpoint_not_settled");
+  const settlement = inspectPluginRunnerCheckpointSettlement(control, identity, checkpoint.state);
+  if (settlement === "identity_mismatch") throw new Error("Plugin Runner checkpoint identity mismatch");
+  if (settlement !== "settled") return deny("checkpoint_not_settled");
+  if (!journalUnchanged()) return deny("journal_changed");
   savePluginRunnerCheckpoint(root, checkpoint.state, identity);
   if (await verifyPriorRunnerdStateForSessionScope({ ...input, root, identity, allowVerifiedBackup: true }) !== "verified") return deny("checkpoint_unverified");
+  if (!journalUnchanged()) return deny("journal_changed");
   if (quarantined) {
     if (existsSync(scoped)) return deny("quarantine_destination_exists");
     renameSync(root, scoped);
@@ -6344,7 +6392,7 @@ function readSettledRunnerdProjection(root: string, identity: Record<string, str
       const orphaned = (event: Record<string, unknown>) => {
         const callId = toolInputCallId(event);
         return options.remoteRunnerGone === true && callId !== null
-          && !toolCallbackOwnedByThisProcess(identity.runId, callId);
+          && !toolCallbackRunningInThisProcess(identity.runId, callId);
       };
       const unanswered = (control.committedEvents as unknown[]).map(record)
         .filter(event => isToolInputEvent(event) && !answered.has(event.sourceEventId) && !orphaned(event));
@@ -6506,7 +6554,7 @@ async function inspectFinishedPerTurnRunnerdOwner(input: {
   }
   if (!prior || prior.run.runtimeMode !== "native") return refuse("owner_missing");
   if (!TERMINAL_HEARTBEAT_RUN_STATUSES.has(prior.run.status)) return refuse("owner_run_not_terminal");
-  const stoppedOwner = confirmedGonePluginTask && prior.run.status === "cancelled"
+  const stoppedOwner = remoteRunnerGone && prior.run.status === "cancelled"
     && prior.owner.phase === "terminal_failure" && prior.owner.failureCode === "native_retry_cancelled"
     && !prior.owner.resultId && hasAcknowledgedNativeRunStopReceipt(prior.run);
   if (!stoppedOwner && prior.owner.phase !== "committed") return refuse(`owner_${retirementReasonName("ownerPhase", prior.owner.phase)}`);
@@ -6843,10 +6891,12 @@ async function migrateRunnerdStateRoot(input: {
   runnerExecutionTarget?: AdapterExecutionTarget | null;
   bootstrapRetryLeaseOwner?: string;
   pluginCheckpointUnavailableConfirmed?: boolean;
+  skipWarmRestore?: boolean;
+  pluginCheckpointRecoveryAttempted?: boolean;
   onPriorOwnerRetired?: () => void;
 }): Promise<VerifiedWarmTransitionBinding | undefined> {
   const scoped = scopedRunnerdStateRoot(input.execution);
-  await restoreWarmRunnerdController(input);
+  if (!input.skipWarmRestore) await restoreWarmRunnerdController(input);
   await restorePerTurnRunnerdController(input);
   // A crash can leave a source archive intent before/after its rename. Until
   // that exact maintenance is settled, absence of a canonical root is not
@@ -6857,7 +6907,7 @@ async function migrateRunnerdStateRoot(input: {
     stateKey: basename(scoped),
   });
   let pluginCheckpointUnavailableConfirmed = input.pluginCheckpointUnavailableConfirmed === true;
-  if (!input.restartRecovery && !input.retainedWarmOwnerRunId && !pluginCheckpointUnavailableConfirmed) {
+  if (!input.restartRecovery && !input.retainedWarmOwnerRunId && !pluginCheckpointUnavailableConfirmed && !input.pluginCheckpointRecoveryAttempted) {
     const recovered = await recoverPluginRunnerCheckpoint(input, scoped);
     if (recovered?.checkpointUnavailable) pluginCheckpointUnavailableConfirmed = true;
   }
@@ -6979,6 +7029,7 @@ async function migrateRunnerdStateRoot(input: {
           claim: input.restartRecovery, target: input.runnerExecutionTarget, identity,
           runId: input.execution.binding.runId, normalizedSessionId: nativeSessionKey(input.execution),
           providerAttempt: input.restartRecovery.providerAttempt,
+          controlPlaneRoot: scoped,
         });
       } catch (error) {
         throw withRemoteRunnerTurnProof(error, scoped);
@@ -7781,7 +7832,7 @@ async function stopRemoteRunnerForReplacement(input: {
 export function withRemoteRunnerTurnProof(error: unknown, root: string): unknown {
   const diagnostic = readRemoteRunnerRecoveryError(error);
   if (diagnostic?.stage !== "process_verification" || diagnostic.reason !== "process_not_running" ||
-      !runnerdStateProvesNoRemoteProviderTurn(root)) return error;
+      !runnerdStateProvesNoRemoteTurnCommand(root)) return error;
   return attachRemoteRunnerRecoveryDiagnostic(error, { ...diagnostic, providerTurnIssued: false });
 }
 
@@ -7792,6 +7843,40 @@ export function runnerdStateProvesNoRemoteProviderTurn(root: string): boolean {
   } catch {
     return false;
   }
+}
+
+function runnerdStateProvesNoRemoteTurnCommand(root: string): boolean {
+  try {
+    return runnerdStateHasNoTurnCommand(readRunnerdControlPlaneState(root));
+  } catch {
+    return false;
+  }
+}
+
+function runnerdStateProvesUnconnectedAuthority(
+  root: string,
+  expected: UnconnectedAuthorityIdentity,
+): boolean {
+  try {
+    return runnerdStateIsUnconnectedAuthority(readRunnerdControlPlaneState(root), expected);
+  } catch {
+    return false;
+  }
+}
+
+function unconnectedAuthorityIdentity(
+  identity: Record<string, unknown>,
+  runId: string,
+  normalizedSessionId: string,
+): UnconnectedAuthorityIdentity {
+  return {
+    runId,
+    normalizedSessionId,
+    runnerInstanceId: String(identity.runnerInstanceId ?? ""),
+    environmentLeaseId: String(identity.environmentLeaseId ?? ""),
+    turnId: String(identity.turnId ?? ""),
+    itemId: String(identity.itemId ?? ""),
+  };
 }
 
 function runnerdStateProvesUnconnectedBootstrap(root: string): boolean {
@@ -8560,16 +8645,57 @@ export function resolveNativeHarnessPersistenceProfile(
   };
 }
 
+/**
+ * Entries excluded during remote sandbox checkpoint backup (`syncOut`).
+ * Remote Codex launches unconditionally wipe and re-stage `codex-home/skills`
+ * from the control plane (`clearRemoteCodexSkills`), so downloading and
+ * hashing skills back out of the sandbox on every turn settle is wasted I/O.
+ * Kept separate from `resolveNativeHarnessPersistenceProfile` so local
+ * Railway-volume WEB-evidence verification continues to preserve local skills.
+ */
+export function remoteHarnessBackupExcludeEntries(
+  directory: Pick<NativeHarnessPersistenceDirectory, "name" | "excludeEntries">,
+): readonly string[] {
+  if (directory.name === "codex-home") {
+    return [
+      ...directory.excludeEntries,
+      ...CODEX_HOME_REMOTE_BACKUP_EXCLUDED_ENTRIES,
+    ];
+  }
+  return directory.excludeEntries;
+}
+
 function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (typeof value === "string") return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    let out = "[";
+    for (let index = 0; index < value.length; index += 1) {
+      if (index > 0) out += ",";
+      if (index in value) out += canonicalJson(value[index]);
+    }
+    return `${out}]`;
+  }
   if (value && typeof value === "object") {
-    const entries = Object.entries(value as Record<string, unknown>).sort(
-      ([left], [right]) => left.localeCompare(right),
-    );
-    return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalJson(entry)}`).join(",")}}`;
+    const record = value as Record<string, unknown>;
+    const keys = Object.keys(record);
+    for (let index = 1; index < keys.length; index += 1) {
+      if (keys[index - 1]!.localeCompare(keys[index]!) > 0) {
+        keys.sort((left, right) => left.localeCompare(right));
+        break;
+      }
+    }
+    let out = "{";
+    for (let index = 0; index < keys.length; index += 1) {
+      const key = keys[index]!;
+      if (index > 0) out += ",";
+      out += `${JSON.stringify(key)}:${canonicalJson(record[key])}`;
+    }
+    return `${out}}`;
   }
   return JSON.stringify(value) ?? "null";
 }
+
+export const nativeSessionCanonicalJson = canonicalJson;
 
 function runnerProviderStateFilename(execution: NativeExecutionInput): string {
   switch (execution.provider.kind) {
@@ -11195,6 +11321,7 @@ export async function executePaperclipNativeSession(input: {
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
   onPersistedNativeLog?: (cursor: number, chunk: string) => Promise<void>;
   onEvent?: (event: AdapterRuntimeEvent) => Promise<void>;
+  onEventBatch?: (events: readonly AdapterRuntimeEvent[]) => Promise<void>;
   /** Only this run's registered private instruction entry.
    * Probe at terminal; persist only after owned shutdown. */
   instructionWorkingCopy?: NativeInstructionWorkingCopy;
@@ -11593,6 +11720,75 @@ async function executePaperclipNativeSessionWithinScope(
   }
 }
 
+const ACPX_BOOTSTRAP_TIMING_SPAN_NAMES = new Set([
+  "acpx.verify_installation",
+  "acpx.sandbox",
+  "acpx.command_and_bridge",
+  "acpx.spawn",
+  "acpx.initialize",
+  "acpx.session_open",
+  "acpx.ensure_session",
+  "acpx.config_admission",
+  "acpx.plan_mode",
+  "acpx.lifetime_ownership",
+  "acpx.runtime_open",
+  "acpx.identity",
+]);
+
+/** Bounded reader for numeric ACPX bootstrap sub-spans emitted via harness.diagnostic. */
+export function parseAcpxBootstrapTimingSpans(
+  payload: unknown,
+  anchorStartedAtMs: number,
+  observedAtMs: number,
+): NativeRunHistoricalSpan[] {
+  const row = record(payload);
+  if (row.code !== "acpx_bootstrap_timing" || typeof row.message !== "string" || row.message.length > 4_096) {
+    return [];
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(row.message);
+  } catch {
+    return [];
+  }
+  const timing = record(parsed);
+  const totalMs = timing.totalMs;
+  if (typeof totalMs !== "number" || !Number.isFinite(totalMs) || totalMs < 0 || totalMs > 300_000) {
+    return [];
+  }
+  if (!Array.isArray(timing.spans)) return [];
+  const baseMs = Math.max(anchorStartedAtMs, observedAtMs - totalMs);
+  const spans: NativeRunHistoricalSpan[] = [];
+  for (const raw of timing.spans.slice(0, 32)) {
+    const entry = record(raw);
+    const name = entry.name;
+    const startOffsetMs = entry.startOffsetMs;
+    const durationMs = entry.durationMs;
+    if (
+      typeof name !== "string" ||
+      !ACPX_BOOTSTRAP_TIMING_SPAN_NAMES.has(name) ||
+      typeof startOffsetMs !== "number" || !Number.isFinite(startOffsetMs) || startOffsetMs < 0 || startOffsetMs > 300_000 ||
+      typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0 || durationMs > 300_000
+    ) {
+      continue;
+    }
+    const startedAtMs = Math.round(baseMs + startOffsetMs);
+    const endedAtMs = Math.round(baseMs + startOffsetMs + durationMs);
+    spans.push({
+      name,
+      parentName: "runner.session.bootstrap",
+      startedAtMs,
+      endedAtMs: Math.max(startedAtMs, endedAtMs),
+    });
+  }
+  return spans;
+}
+
+export function supportsWarmSandboxExecutionContext(provider: NativeExecutionInput["provider"]): boolean {
+  return provider.kind === "codex"
+    || (provider.kind === "acpx" && (provider.agent === "claude" || provider.agent === "antigravity"));
+}
+
 async function executePaperclipNativeSessionAttempt(
   input: Parameters<typeof executePaperclipNativeSession>[0],
   prepareAfterClaim?: () => Promise<Parameters<typeof executePaperclipNativeSession>[0]>,
@@ -11620,13 +11816,67 @@ async function executePaperclipNativeSessionAttempt(
     : null;
   const stagedRestart = input.restartRecovery?.kind === "reattach_remote_runner"
     ? await verifyStagedAttachmentRestart(input) : null;
-  const timeController = createRunPreparationTiming(input.execution.binding.runId, "native.controller");
+  const rawTimeController = createRunPreparationTiming(input.execution.binding.runId, "native.controller");
+  let activeControllerTrace: NativeRunTrace | null = null;
+  const pendingControllerSpans: Array<{
+    name: string;
+    parentName: string;
+    startedAtMs: number;
+    endedAtMs: number;
+    outcome?: "ok" | "failed";
+  }> = [];
+  const recordControllerSpan = (
+    phase: Parameters<typeof rawTimeController>[0],
+    parentName: string,
+    startedAtMs: number,
+    endedAtMs: number,
+    outcome: "ok" | "failed",
+  ) => {
+    // Keep pre-trace and post-trace controller timings visible in run.performance.span
+    // without blocking execution (deferRunLog writes run-log rows asynchronously).
+    if (phase === "span_persistence") return;
+    const span = {
+      name: `native.controller.${phase}`,
+      parentName,
+      startedAtMs,
+      endedAtMs,
+      ...(outcome === "failed" ? { outcome: "failed" as const } : {}),
+    };
+    if (activeControllerTrace) {
+      void activeControllerTrace.record(span, { deferRunLog: true }).catch(() => undefined);
+    } else if (pendingControllerSpans.length < 32) {
+      pendingControllerSpans.push(span);
+    }
+  };
+  const createScopedControllerTiming = (parentName: string): typeof rawTimeController =>
+    async (phase, work) => {
+      if (phase === "span_persistence") return rawTimeController(phase, work);
+      const spanName = `native.controller.${phase}`;
+      const startedAtMs = Date.now();
+      const scope = activeControllerTrace?.start(spanName, { parentName, startedAtMs }) ?? null;
+      let outcome: "ok" | "failed" = "failed";
+      try {
+        const result = await rawTimeController(phase, work);
+        outcome = "ok";
+        return result;
+      } finally {
+        const endedAtMs = Date.now();
+        if (scope && activeControllerTrace) {
+          void activeControllerTrace.end(scope, { endedAtMs, outcome, deferRunLog: true }).catch(() => undefined);
+        } else {
+          recordControllerSpan(phase, parentName, startedAtMs, endedAtMs, outcome);
+        }
+      }
+    };
+  const timeController = createScopedControllerTiming("task.prepare");
+  const backendTimeController = createScopedControllerTiming("native.controller.backend_setup");
   const target = input.runnerExecutionTarget;
   const portableTarget = target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask ? target : undefined;
   const companyId = input.execution.binding.companyId;
   const portablePreparationLeaseId = input.restartRecovery?.kind === "bootstrap_incomplete"
     ? input.restartRecovery.portablePreparationLeaseId : undefined;
   const targetLease = portableTarget?.leaseId ? (await input.db.select({
+    provider: environmentLeases.provider,
     metadata: environmentLeases.metadata, providerLeaseId: environmentLeases.providerLeaseId,
     ...(portablePreparationLeaseId ? { unlaunchedPortable: unlaunchedPortableTaskLease() } : {}),
   }).from(environmentLeases).where(and(eq(environmentLeases.companyId, companyId), eq(environmentLeases.id, portableTarget.leaseId))))[0] : undefined;
@@ -11647,10 +11897,12 @@ async function executePaperclipNativeSessionAttempt(
       });
     }
   }
-  if (input.useRunnerd) await timeController("warm_restore", () => restoreWarmRunnerdController(
-    replayPortablePreparation
-      ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
-      : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }));
+  if (input.useRunnerd) {
+    await timeController("warm_restore", () => restoreWarmRunnerdController(
+      replayPortablePreparation
+        ? { ...input, restartRecovery: undefined, ignoreWarmOwner: otherSandboxPredecessorEnded }
+        : { ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }));
+  }
   const identityRedactor = createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY);
   const outputRedactor = createAgentIdentityRedactor(input.runnerEnvironment?.PAPERCLIP_AGENT_PRIVATE_KEY, input.outputSecrets);
   const redactIdentityText = (text: string) => redactSensitiveText(
@@ -11694,6 +11946,7 @@ async function executePaperclipNativeSessionAttempt(
     runId: traceRunId,
     startedAtMs: preparationStarts.runStartedAtMs,
     onEvent: input.onEvent,
+    onEventBatch: input.onEventBatch,
     onFinish: () => {
       if (nativeRunRecoveryFlushers.get(traceRunId) === flushRecovery) nativeRunRecoveryFlushers.delete(traceRunId);
     },
@@ -11736,6 +11989,7 @@ async function executePaperclipNativeSessionAttempt(
       : null;
   // The spans are recorded now; their run-log rows are written in the
   // background so the provider start does not wait for one insert per span.
+  activeControllerTrace = trace;
   await timeController("span_persistence", async () => {
     for (const span of preparationSpans) {
       const rootMilestone = isNativeRunRootHistoricalSpan(span.name);
@@ -11750,6 +12004,9 @@ async function executePaperclipNativeSessionAttempt(
     }
     if (environmentScope) {
       await trace.end(environmentScope, { endedAtMs: environmentEndedAtMs, deferRunLog: true });
+    }
+    for (const span of pendingControllerSpans.splice(0)) {
+      await trace.record(span, { deferRunLog: true });
     }
   });
   let retainedTransition: VerifiedWarmTransitionBinding | undefined;
@@ -11810,6 +12067,7 @@ async function executePaperclipNativeSessionAttempt(
     } else releasedWarmSource(input, cachedReleasedOwner.pluginTaskId ?? null);
   }
   let pluginCheckpointUnavailableConfirmed = false;
+  let pluginCheckpointRecoveryAttempted = false;
   let priorOwnerRetired = false;
   if (input.useRunnerd && canRecoverWarmOwner && !input.backend &&
       input.runnerExecutionTarget?.kind === "remote" &&
@@ -11827,6 +12085,7 @@ async function executePaperclipNativeSessionAttempt(
         pluginTaskDescription = description;
       }
       if (taskTarget.sandboxLeaseAcquisition?.outcome !== "resumed" && !portableSource) {
+        pluginCheckpointRecoveryAttempted = true;
         const recovered = await recoverPluginRunnerCheckpoint(input, root);
         if (recovered?.checkpointUnavailable) pluginCheckpointUnavailableConfirmed = true;
       }
@@ -11898,6 +12157,8 @@ async function executePaperclipNativeSessionAttempt(
       runnerExecutionTarget: input.runnerExecutionTarget,
       bootstrapRetryLeaseOwner: input.leaseOwner,
       pluginCheckpointUnavailableConfirmed,
+      skipWarmRestore: true,
+      pluginCheckpointRecoveryAttempted,
     }));
     retainedTransition = migration.binding;
     priorOwnerRetired = migration.priorOwnerRetired;
@@ -12126,7 +12387,7 @@ async function executePaperclipNativeSessionAttempt(
           const retained = warmNativeSessions.get(nativeSessionScopeKey(input.execution));
           if (canRecoverWarmOwner && target?.kind === "remote" && target.transport === "sandbox" && target.runnerTask && target.leaseId &&
               ((retained?.pluginTaskId && idleWarmNativeSessionOwnerRunId({ ...input, ignoreWarmOwner: otherSandboxPredecessorEnded }) !== undefined) || remoteWarmRecovery?.releasedSource) &&
-              (input.execution.provider.kind === "codex" || (input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude"))) {
+              supportsWarmSandboxExecutionContext(input.execution.provider)) {
             claimedStartupContext = new NativeExecutionContext(input.execution, Math.min(executionLeaseTtlMs,
               coldAdmissionTimeoutMs(input.execution.provider.kind, input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined, false)));
             nativeSessionStartups.get(input.execution.binding.runId)!.executionContext = claimedStartupContext;
@@ -12657,7 +12918,14 @@ async function executePaperclipNativeSessionAttempt(
           await trace.record({name:"completion.tool_accepted",parentName:"native.session.execute",startedAtMs:at,endedAtMs:at});
         }
         if (event.eventType === "harness.diagnostic") {
-          await recordNativeProviderPerformanceSpans(trace, parseProviderPerformanceSpans(event.payload, Date.now()));
+          const observedAtMs = Date.now();
+          await recordNativeProviderPerformanceSpans(trace, parseProviderPerformanceSpans(event.payload, observedAtMs));
+          const acpxBootstrapSpans = parseAcpxBootstrapTimingSpans(event.payload, nativeSessionExecuteStartedAtMs, observedAtMs);
+          if (acpxBootstrapSpans.length > 0) {
+            trace.defer(async () => {
+              await Promise.all(acpxBootstrapSpans.map(span => trace.record(span, { deferRunLog: true })));
+            });
+          }
         }
         const textKind = !firstTokenRecorded ? observeDeliverableText(event) : null;
         if (textKind) {
@@ -12983,8 +13251,7 @@ async function executePaperclipNativeSessionAttempt(
     const entry = warmNativeSessions.get(warmSessionId);
     const releasedSource = entry?.released ? releasedWarmSource(input, entry.pluginTaskId ?? null) : undefined;
     if (entry || remoteWarmRecovery?.releasedSource) {
-      if (input.execution.provider.kind === "codex" ||
-          (input.execution.provider.kind === "acpx" && input.execution.provider.agent === "claude")) {
+      if (supportsWarmSandboxExecutionContext(input.execution.provider)) {
         executionContext = claimedStartupContext ?? new NativeExecutionContext(input.execution,
           Math.floor(Math.min(coldAdmissionTimeoutMs(input.execution.provider.kind, input.execution.provider.kind === "acpx" ? input.execution.provider.agent : undefined, false),
             startupForAdmission!.executionLeaseRenewal!.remainingMs())));
@@ -13186,15 +13453,23 @@ async function executePaperclipNativeSessionAttempt(
       return input.runnerEnvironment;
     };
     const overlapGitHubPreparation = needsCoreGitHubAccess(input) && input.useRunnerd && input.backend === undefined
+      && !existingWarmSession
       && input.runnerExecutionTarget?.kind === "remote"
-      && (input.execution.provider.kind === "codex" || input.execution.provider.kind === "opencode")
+      && (input.execution.provider.kind === "codex" || input.execution.provider.kind === "opencode" || input.execution.provider.kind === "acpx")
       && input.execution.schema !== "paperclip.native-execution-input.v6"
       && input.execution.schema !== "paperclip.native-execution-input.v8";
-    if (!overlapGitHubPreparation) {
-      if (executionContext) await executionContext.wait(prepareRunnerEnvironment); else await prepareRunnerEnvironment();
-    }
     const resolveWake = () => timeController("wake_binding", () => resolveCurrentWakeCommentsBinding(input.db, input.execution.binding));
-    const expectedCurrentWakeComments = await (executionContext ? executionContext.wait(resolveWake) : resolveWake());
+    let expectedCurrentWakeComments: Awaited<ReturnType<typeof resolveCurrentWakeCommentsBinding>>;
+    if (!overlapGitHubPreparation) {
+      const prepareEnv = () => executionContext ? executionContext.wait(prepareRunnerEnvironment) : prepareRunnerEnvironment();
+      const resolveWakeGuarded = () => executionContext ? executionContext.wait(resolveWake) : resolveWake();
+      const [envResult, wakeResult] = await Promise.allSettled([prepareEnv(), resolveWakeGuarded()]);
+      if (envResult.status === "rejected") throw envResult.reason;
+      if (wakeResult.status === "rejected") throw wakeResult.reason;
+      expectedCurrentWakeComments = wakeResult.value;
+    } else {
+      expectedCurrentWakeComments = await (executionContext ? executionContext.wait(resolveWake) : resolveWake());
+    }
     let remoteWarmRecoveryPending = remoteWarmRecovery !== undefined;
     const beginRetainedRunAttachment = (session: NativeSession) => () => {
       session.beginRunAttachment?.({ identity: { runId: input.execution.binding.runId, sessionId: session.identity().sessionId,
@@ -13212,6 +13487,8 @@ async function executePaperclipNativeSessionAttempt(
         runnerArtifact: restoredController ? { version: restoredController.runnerVersion, digest: restoredController.runnerDigest } : undefined,
       } : undefined,
       ...(overlapGitHubPreparation ? { prepareRunnerEnvironment } : {}),
+      preResolvedWakeComments: { value: expectedCurrentWakeComments },
+      timeController: backendTimeController,
       // Durable scope and prior-run verification use the controller's
       // canonical workspace identity. createRunnerdBackend separately
       // projects remoteCwd into the provider execution boundary.
@@ -13313,6 +13590,8 @@ async function executePaperclipNativeSessionAttempt(
           runnerInstanceId: effectiveRunnerInstanceId,
           controllerPersistence: input.runnerExecutionTarget?.kind === "remote" ? { bootId: controller.bootId } : undefined,
           durableEnvironmentLeaseId: durableRunnerBinding?.environmentLeaseId,
+          preResolvedWakeComments: { value: expectedCurrentWakeComments },
+          timeController: backendTimeController,
           trace,
           toolTrace,
         });
@@ -13326,7 +13605,14 @@ async function executePaperclipNativeSessionAttempt(
             eq(environmentLeases.id, input.runnerExecutionTarget.leaseId),
           )).then(rows => rows[0])
       : null;
-    let remoteCleanupLease = await readRemoteCleanupLease();
+    let remoteCleanupLease =
+      targetLease &&
+      portableTarget?.leaseId &&
+      input.runnerExecutionTarget?.kind === "remote" &&
+      input.runnerExecutionTarget.transport === "sandbox" &&
+      input.runnerExecutionTarget.leaseId === portableTarget.leaseId
+        ? { provider: targetLease.provider, providerLeaseId: targetLease.providerLeaseId }
+        : await readRemoteCleanupLease();
     const continueAfterUnavailableReuse = async (error: unknown, recovering = false) => {
       const target = input.runnerExecutionTarget;
       const releasedRecovery = recovering && remoteWarmRecovery?.releasedSource ? remoteWarmRecovery : undefined;
@@ -14002,6 +14288,8 @@ async function executePaperclipNativeSessionAttempt(
           && isGovernancePauseStop({ status: "cancelled", resultJson: stoppedRun.resultJson });
         if (stoppedRun && (pendingStartupStop || hasAcknowledgedNativeStopIntent(stoppedRun) || hasAcknowledgedNativeReassignmentStopIntent(stoppedRun)
           || governancePauseStop || hasAcknowledgedNativeLifecycleStopIntent(stoppedRun)
+          || hasAcknowledgedNativeGitHubSupersessionStopIntent(stoppedRun)
+          || (stoppedRun.status === "cancelled" && hasAcknowledgedNativeRunStopReceipt(stoppedRun))
           || (error instanceof NativeCancellationPendingRecoveryError && hasAcknowledgedNativeRunStopReceipt(stoppedRun)))) {
           const [settled] = await writeExecutionControl(input.db, [DELIVERY_QUEUES.executionFinalization, DELIVERY_QUEUES.accounting], tx => tx.update(nativeRunFinalizations).set({
             phase: "terminal_failure", failureCode: "native_retry_cancelled", nextAttemptAt: null,
@@ -14058,6 +14346,7 @@ async function executePaperclipNativeSessionAttempt(
         if (taskSettleScope) {
           await trace.end(taskSettleScope, { outcome: "ok" });
         }
+        await controlPlane.flushEventPersistenceObservers().catch(() => {});
         await trace.finish("ok");
         throw error;
       }
@@ -14078,6 +14367,7 @@ async function executePaperclipNativeSessionAttempt(
         if (taskSettleScope) {
           await trace.end(taskSettleScope, { outcome: "ok" });
         }
+        await controlPlane.flushEventPersistenceObservers().catch(() => {});
         await trace.finish("ok");
         throw error;
       }
@@ -14762,6 +15052,7 @@ async function executePaperclipNativeSessionAttempt(
         }
         if (taskSettleScope)
           await trace.end(taskSettleScope, { outcome: "failed" });
+        await attemptFailureStep(() => controlPlane.flushEventPersistenceObservers());
         await trace.finish("failed");
       });
       throw error;
@@ -15053,6 +15344,7 @@ async function executePaperclipNativeSessionAttempt(
         terminal.runTerminalState === "succeeded" ? "ok" : "failed",
     });
   }
+  await controlPlane.flushEventPersistenceObservers().catch(() => {});
   await trace.finish(
     terminal.runTerminalState === "succeeded" ? "ok" : "failed",
   );
@@ -15266,8 +15558,8 @@ export async function verifyRemoteProviderPackManifest(packRoot: string): Promis
   while (!step.done) {
     const request = step.value;
     const digest = request.kind === "file"
-      ? await sha256FileStreamed(request.path)
-      : await sha256DirectoryTreeStreamed(request.path, unsupportedProviderDistEntry);
+      ? await cachedFileSha256(request.path)
+      : await cachedDirectoryTreeSha256(request.path, unsupportedProviderDistEntry);
     step = checks.next(digest);
   }
   return step.value;
@@ -15480,6 +15772,8 @@ export function assertRemoteRunnerBuildMetadata(
 }
 
 const REMOTE_RUNNER_STAGE_TIMEOUT_MS = 300_000;
+const REMOTE_RUNNER_STREAM_FILE_MIN_BYTES = 1024 * 1024;
+const REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS = 60_000;
 
 export async function stageRemoteRunnerFile(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
@@ -15487,6 +15781,7 @@ export async function stageRemoteRunnerFile(input: {
   sourcePath: string;
   targetPath: string;
   mode: number;
+  signal?: AbortSignal;
 }): Promise<void> {
   const runner = input.runner;
   if (runner.syncIn) {
@@ -15503,6 +15798,28 @@ export async function stageRemoteRunnerFile(input: {
         ],
       },
     ]);
+    return;
+  }
+  if (
+    input.target.transport === "ssh" &&
+    input.target.spec &&
+    (await stat(input.sourcePath)).size >= REMOTE_RUNNER_STREAM_FILE_MIN_BYTES
+  ) {
+    try {
+      await streamFileToSsh({
+        spec: input.target.spec,
+        sourcePath: input.sourcePath,
+        targetPath: input.targetPath,
+        mode: input.mode,
+        timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
+        signal: input.signal,
+      });
+    } catch (error) {
+      if (input.signal?.aborted) throw error;
+      throw remoteStagingFailure("runner_remote_staging_failed", {
+        stderr: error instanceof Error ? error.message : String(error),
+      });
+    }
     return;
   }
   const bytes = await readFile(input.sourcePath);
@@ -15567,6 +15884,84 @@ async function removeRemoteCheckpointSnapshot(
     .catch(() => undefined);
 }
 
+const CHECKPOINT_SYNC_MS_PER_MIB = 2_000;
+
+async function runRunnerDirectorySync(
+  syncFn: NonNullable<CommandManagedRuntimeRunner["syncIn"]>,
+  operations: SandboxSyncOperation[],
+  options: SandboxSyncOptions | undefined,
+): Promise<void> {
+  // Preserve single-argument invocation when no override is needed so existing
+  // runner test stubs matching `toHaveBeenCalledWith([operation])` keep passing.
+  await (options ? syncFn(operations, options) : syncFn(operations));
+}
+
+const CHECKPOINT_ARCHIVE_BYTES_PREFIX = "__PAPERCLIP_ARCHIVE_BYTES__=";
+
+function parsePositiveByteCount(stdout: string): number | null {
+  const markerMatches = [...stdout.matchAll(/__PAPERCLIP_ARCHIVE_BYTES__=(\d+)/g)];
+  const raw = markerMatches.at(-1)?.[1] ?? (/^\d+$/.test(stdout.trim()) ? stdout.trim() : null);
+  if (!raw) return null;
+  const bytes = Number(raw);
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+}
+
+export async function localDirectoryByteSize(
+  root: string,
+  fsOps: { readdir: typeof readdir; lstat: typeof lstat } = { readdir, lstat },
+): Promise<number | null> {
+  try {
+    let totalBytes = 0;
+    const pending = [root];
+    while (pending.length > 0) {
+      const directory = pending.pop()!;
+      for (const entry of await fsOps.readdir(directory, { withFileTypes: true })) {
+        if (entry.isSymbolicLink()) continue;
+        const path = join(directory, entry.name);
+        if (entry.isDirectory()) {
+          pending.push(path);
+          continue;
+        }
+        const metadata = await fsOps.lstat(path);
+        if (metadata.isDirectory()) {
+          pending.push(path);
+        } else if (metadata.isFile()) {
+          totalBytes += metadata.size;
+          if (
+            sandboxSyncTimeoutMsForBytes(totalBytes, CHECKPOINT_SYNC_MS_PER_MIB) >=
+            MAX_SANDBOX_SYNC_TIMEOUT_MS
+          ) {
+            return totalBytes;
+          }
+        }
+      }
+    }
+    return totalBytes > 0 ? totalBytes : null;
+  } catch {
+    return null;
+  }
+}
+
+async function remoteRunnerDirectoryByteSize(
+  runner: CommandManagedRuntimeRunner,
+  sourcePath: string,
+): Promise<number | null> {
+  const escapedSource = sourcePath.replaceAll("'", "'\\''");
+  const result = await runner
+    .execute({
+      command: "sh",
+      args: ["-c", `du -sk -- '${escapedSource}'`],
+      bypassSession: true,
+      timeoutMs: 10_000,
+    })
+    .catch(() => null);
+  if (!result || result.exitCode !== 0 || result.timedOut) return null;
+  const match = /^(\d+)\s/.exec(result.stdout.trim());
+  if (!match) return null;
+  const bytes = Number(match[1]) * 1024;
+  return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+}
+
 export async function stageRemoteRunnerDirectory(input: {
   target: Extract<AdapterExecutionTarget, { kind: "remote" }>;
   runner: CommandManagedRuntimeRunner;
@@ -15574,6 +15969,7 @@ export async function stageRemoteRunnerDirectory(input: {
   targetPath: string;
   mode: number;
   excludeEntries?: readonly string[];
+  signal?: AbortSignal;
 }): Promise<void> {
   const excludeArgs = archiveExcludeArgs(input.excludeEntries ?? []);
   if (input.runner.syncIn) {
@@ -15596,21 +15992,48 @@ export async function stageRemoteRunnerDirectory(input: {
         });
         sourcePath = stagingRoot;
       }
-      await input.runner.syncIn([
-        {
-          operationId: `runner-stage-dir-${randomUUID()}`,
-          files: [
-            {
-              sourcePath,
-              targetPath: input.targetPath,
-              kind: "directory",
-              mode: input.mode,
-            },
-          ],
-        },
-      ]);
+      const syncOptions = resolveSandboxSyncOptions(
+        await localDirectoryByteSize(sourcePath),
+        CHECKPOINT_SYNC_MS_PER_MIB,
+      );
+      await runRunnerDirectorySync(
+        input.runner.syncIn,
+        [
+          {
+            operationId: `runner-stage-dir-${randomUUID()}`,
+            files: [
+              {
+                sourcePath,
+                targetPath: input.targetPath,
+                kind: "directory",
+                mode: input.mode,
+              },
+            ],
+          },
+        ],
+        syncOptions,
+      );
     } finally {
       if (stagingRoot) rmSync(stagingRoot, { recursive: true, force: true });
+    }
+    return;
+  }
+  if (input.target.transport === "ssh" && input.target.spec && (input.mode & 0o222) !== 0) {
+    try {
+      await streamDirectoryToSsh({
+        spec: input.target.spec,
+        sourceDir: input.sourcePath,
+        targetDir: input.targetPath,
+        mode: input.mode,
+        excludeArgs,
+        timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
+        signal: input.signal,
+      });
+    } catch (error) {
+      if (input.signal?.aborted) throw error;
+      throw remoteStagingFailure("runner_remote_directory_staging_failed", {
+        stderr: error instanceof Error ? error.message : String(error),
+      });
     }
     return;
   }
@@ -15686,12 +16109,22 @@ export async function prepareRemoteProviderPackOnTarget(input: {
       ...(seal ? { seal } : {}) });
   const discoverPreinstalledProviderPack = async () => {
     if (!remoteTarget || !remoteCommandRunner) return [];
+    const expectedDigestHex = remoteTarget.transport === "ssh"
+      ? normalizeSha256Hex(expectedProviderPackManifest.digest)
+      : null;
     const result = await remoteCommandRunner.execute({
       command: "sh",
-      args: [
-        "-c",
-        'for candidate in /opt/paperclip-runner/provider-pack "$HOME/.local/share/paperclip-runner/provider-pack"; do if [ -f "$candidate/provider-pack.json" ]; then printf \'%s\\n\' "$candidate"; fi; done',
-      ],
+      args: expectedDigestHex
+        ? [
+            "-c",
+            SSH_PROVIDER_PACK_CACHE_DISCOVER_SCRIPT,
+            "paperclip-ssh-provider-pack-discover",
+            expectedDigestHex,
+          ]
+        : [
+            "-c",
+            'for candidate in /opt/paperclip-runner/provider-pack "$HOME/.local/share/paperclip-runner/provider-pack"; do if [ -f "$candidate/provider-pack.json" ]; then printf \'%s\\n\' "$candidate"; fi; done',
+          ],
       cwd: remoteTarget.remoteCwd,
       bypassSession: true,
       timeoutMs: 10_000,
@@ -15700,6 +16133,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
     return result.stdout.split(/\r?\n/).map(parseRemoteExecutableCandidate)
       .filter((candidate): candidate is string => candidate !== null);
   };
+  let rejectedSshCachedPack = false;
   const packSource = await prepareVerifiedRemoteProviderPack({
     trace: input.trace,
     verifyStaged: () => measureNativeRunnerSpan(
@@ -15711,48 +16145,74 @@ export async function prepareRemoteProviderPackOnTarget(input: {
       onRejected,
       candidates: preinstalledProviderPackRoots = await measureNativeRunnerSpan(input.trace, "provider_pack.discover", discoverPreinstalledProviderPack),
       verifyAndLink: async (preinstalledProviderPack) => {
-        const preinstalledManifest = await measureNativeRunnerSpan(
-          input.trace,
-          "provider_pack.verify_preinstalled",
-          () => verifyRemoteProviderPack(preinstalledProviderPack, true),
-        );
-        const escapedSource = preinstalledProviderPack.replaceAll(
-          "'",
-          "'\\''",
-        );
-        const escapedTarget = stagedRemoteProviderPackRoot.replaceAll(
-          "'",
-          "'\\''",
-        );
-        const escapedParent = posix
-          .dirname(stagedRemoteProviderPackRoot)
-          .replaceAll("'", "'\\''");
-        const linked = await measureNativeRunnerSpan(input.trace, "provider_pack.link_preinstalled", () => remoteCommandRunner.execute({
-          command: "sh",
-          args: [
-            "-c",
-            `umask 077; mkdir -p '${escapedParent}' && rm -rf '${escapedTarget}' && ln -s '${escapedSource}' '${escapedTarget}'`,
-          ],
-          cwd: remoteTarget.remoteCwd,
-          bypassSession: true,
-          timeoutMs: 10_000,
-        }));
-        if (linked.exitCode !== 0 || linked.timedOut) {
-          throw providerPackIncompatible("link_failed", "preinstalled provider pack could not be linked");
+        const isSshCached = remoteTarget.transport === "ssh" && isSshCachedProviderPackPath(preinstalledProviderPack, expectedProviderPackManifest.digest);
+        try {
+          const preinstalledManifest = await measureNativeRunnerSpan(
+            input.trace,
+            "provider_pack.verify_preinstalled",
+            () => verifyRemoteProviderPack(preinstalledProviderPack, true),
+          );
+          if (isSshCached) {
+            const installed = await measureNativeRunnerSpan(input.trace, "provider_pack.link_preinstalled", () =>
+              installCachedSshProviderPack({
+                runner: remoteCommandRunner,
+                cwd: remoteTarget.remoteCwd,
+                cachedPackDir: preinstalledProviderPack,
+                targetPath: stagedRemoteProviderPackRoot,
+              }),
+            );
+            if (!installed) {
+              throw providerPackIncompatible("link_failed", "cached SSH provider pack could not be installed");
+            }
+            activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
+            selectedProviderPackManifest = preinstalledManifest;
+            await input.onLog?.(
+              "stderr",
+              "[paperclip-runner] reusing cached provider pack from the SSH host\n",
+            );
+            return;
+          }
+          const escapedSource = preinstalledProviderPack.replaceAll(
+            "'",
+            "'\\''",
+          );
+          const escapedTarget = stagedRemoteProviderPackRoot.replaceAll(
+            "'",
+            "'\\''",
+          );
+          const escapedParent = posix
+            .dirname(stagedRemoteProviderPackRoot)
+            .replaceAll("'", "'\\''");
+          const linked = await measureNativeRunnerSpan(input.trace, "provider_pack.link_preinstalled", () => remoteCommandRunner.execute({
+            command: "sh",
+            args: [
+              "-c",
+              `umask 077; mkdir -p '${escapedParent}' && rm -rf '${escapedTarget}' && ln -s '${escapedSource}' '${escapedTarget}'`,
+            ],
+            cwd: remoteTarget.remoteCwd,
+            bypassSession: true,
+            timeoutMs: 10_000,
+          }));
+          if (linked.exitCode !== 0 || linked.timedOut) {
+            throw providerPackIncompatible("link_failed", "preinstalled provider pack could not be linked");
+          }
+          activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
+          selectedProviderPackManifest = preinstalledManifest;
+          await input.onLog?.(
+            "stderr",
+            "[paperclip-runner] using manifest-matched preinstalled provider pack\n",
+          );
+        } catch (error) {
+          if (isSshCached) rejectedSshCachedPack = true;
+          throw error;
         }
-        activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
-        selectedProviderPackManifest = preinstalledManifest;
-        await input.onLog?.(
-          "stderr",
-          "[paperclip-runner] using manifest-matched preinstalled provider pack\n",
-        );
       },
     }),
     stageAndVerify: async () => {
       if (!configuredProviderPackRoot) {
         throw new Error("runner_remote_provider_artifact_incompatible: install the matching Paperclip package and Daytona image; the image provider pack did not match the bundled release identity");
       }
-      if (!remoteCommandRunner.syncIn) {
+      if (!remoteCommandRunner.syncIn && !(remoteTarget.transport === "ssh" && remoteTarget.spec)) {
         throw new Error(
           "runner_remote_provider_artifact_incompatible: this remote transport cannot stage a provider pack; preinstall the exact manifest-matched pack",
         );
@@ -15776,6 +16236,7 @@ export async function prepareRemoteProviderPackOnTarget(input: {
           sourcePath: sourceRoot,
           targetPath: stagedRemoteProviderPackRoot,
           mode: 0o700,
+          signal: input.signal,
         }),
         verifyStagedCore: async () => {
           const escapedTarget = stagedRemoteProviderPackRoot.replaceAll("'", "'\\''");
@@ -15803,6 +16264,15 @@ export async function prepareRemoteProviderPackOnTarget(input: {
         },
         verifyUploaded: async () => { await verifyRemoteProviderPack(stagedRemoteProviderPackRoot); },
       });
+      if (remoteTarget.transport === "ssh") {
+        await populateCachedSshProviderPack({
+          runner: remoteCommandRunner,
+          cwd: remoteTarget.remoteCwd,
+          sourcePackDir: stagedRemoteProviderPackRoot,
+          digest: expectedProviderPackManifest.digest,
+          replaceExisting: rejectedSshCachedPack,
+        });
+      }
       activeRemoteProviderPackRoot = stagedRemoteProviderPackRoot;
       selectedProviderPackManifest = expectedProviderPackManifest;
     },
@@ -16025,6 +16495,8 @@ export async function syncRemoteRunnerDirectoryOut(input: {
     let syncSourcePath = input.sourcePath;
     let snapshotPath: string | null = null;
     let providerExclude: string[] | null = null;
+    let syncBytes: number | null = null;
+    let snapshotStdoutNonEmpty = false;
     if (excluded.length > 0) {
       const checkpointId = randomUUID();
       snapshotPath = posix.join(
@@ -16042,10 +16514,11 @@ export async function syncRemoteRunnerDirectoryOut(input: {
           `set -e; umask 077; mkdir -p '${escapedSnapshot}'; ` +
             `trap "rm -f '${escapedArchive}'" EXIT; ` +
             `tar ${excludeArgs} -cf '${escapedArchive}' -C '${escapedSource}' .; ` +
+            `printf '\\n${CHECKPOINT_ARCHIVE_BYTES_PREFIX}%s\\n' "$(wc -c < '${escapedArchive}' | tr -d '[:space:]')"; ` +
             `tar -xf '${escapedArchive}' -C '${escapedSnapshot}'`,
         ],
         bypassSession: true,
-        timeoutMs: 120_000,
+        timeoutMs: REMOTE_RUNNER_STAGE_TIMEOUT_MS,
       });
       if (snapshotResult.exitCode !== 0 || snapshotResult.timedOut) {
         // A partial copy would hold sandbox disk that the next save needs.
@@ -16062,23 +16535,36 @@ export async function syncRemoteRunnerDirectoryOut(input: {
         providerExclude = [...excluded];
       } else {
         syncSourcePath = snapshotPath;
+        syncBytes = parsePositiveByteCount(snapshotResult.stdout);
+        snapshotStdoutNonEmpty = snapshotResult.stdout.trim().length > 0;
       }
     }
     try {
-      await input.runner.syncOut([
-        {
-          operationId: `runner-checkpoint-dir-${randomUUID()}`,
-          files: [
-            {
-              sourcePath: syncSourcePath,
-              targetPath: input.targetPath,
-              kind: "directory",
-              mode: input.mode,
-              ...(providerExclude ? { exclude: providerExclude } : {}),
-            },
-          ],
-        },
-      ]);
+      // Snapshot tar scripts emit a delimited archive size marker on stdout;
+      // fall back to du -sk when no snapshot ran, disk-full fell back to provider
+      // exclusions, or non-empty provider output omitted the marker.
+      if (syncBytes === null && (excluded.length === 0 || providerExclude !== null || snapshotStdoutNonEmpty)) {
+        syncBytes = await remoteRunnerDirectoryByteSize(input.runner, syncSourcePath);
+      }
+      const syncOptions = resolveSandboxSyncOptions(syncBytes, CHECKPOINT_SYNC_MS_PER_MIB);
+      await runRunnerDirectorySync(
+        input.runner.syncOut,
+        [
+          {
+            operationId: `runner-checkpoint-dir-${randomUUID()}`,
+            files: [
+              {
+                sourcePath: syncSourcePath,
+                targetPath: input.targetPath,
+                kind: "directory",
+                mode: input.mode,
+                ...(providerExclude ? { exclude: providerExclude } : {}),
+              },
+            ],
+          },
+        ],
+        syncOptions,
+      );
     } finally {
       if (snapshotPath) {
         await removeRemoteCheckpointSnapshot(input.runner, snapshotPath);
@@ -16229,12 +16715,15 @@ async function readRemoteRunnerProviderState(input: {
 }
 
 const REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS = 20_000;
+const REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS = 60_000;
+const REMOTE_RUNNER_PROCESS_IDENTITY_READ_TIMEOUT_MS = 2_000;
+const REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS = 15_000;
 const REMOTE_RUNNER_PROCESS_POLL_MS = 1_000;
 
 // Linux boot identity plus start ticks identifies a process generation across
 // PID reuse. exec preserves both the launch shell's PID and its start ticks.
 const REMOTE_RUNNER_PROCESS_FINGERPRINT_SCRIPT =
-  "process_fingerprint=$(node -e 'const fs=require(\"node:fs\");try{const stat=fs.readFileSync(\"/proc/\"+process.argv[1]+\"/stat\",\"utf8\");const end=stat.lastIndexOf(\") \");const ticks=stat.slice(end+2).trim().split(/\\s+/)[19];const boot=fs.readFileSync(\"/proc/sys/kernel/random/boot_id\",\"utf8\").trim();if(end<0||!/^\\d+$/.test(ticks||\"\")||!/^[-a-fA-F0-9]+$/.test(boot))process.exit(4);process.stdout.write(\"linux:\"+boot+\":\"+ticks)}catch{process.exit(4)}' \"$pid\")";
+  "process_fingerprint=$(node -e 'const fs=require(\"node:fs\");const statPath=\"/proc/\"+process.argv[1]+\"/stat\";if(fs.existsSync(statPath)){try{const stat=fs.readFileSync(statPath,\"utf8\");const end=stat.lastIndexOf(\") \");const ticks=stat.slice(end+2).trim().split(/\\s+/)[19];const boot=fs.readFileSync(\"/proc/sys/kernel/random/boot_id\",\"utf8\").trim();if(end<0||!/^\\d+$/.test(ticks||\"\")||!/^[-a-fA-F0-9]+$/.test(boot))process.exit(4);process.stdout.write(\"linux:\"+boot+\":\"+ticks)}catch{process.exit(4)}}else if(process.platform===\"darwin\"){try{const cp=require(\"node:child_process\");const boot=cp.execFileSync(\"/usr/sbin/sysctl\",[\"-n\",\"kern.bootsessionuuid\"],{encoding:\"utf8\"}).trim().toLowerCase();const lstart=cp.execFileSync(\"/bin/ps\",[\"-o\",\"lstart=\",\"-p\",process.argv[1]],{encoding:\"utf8\",env:{...process.env,LC_ALL:\"C\",TZ:\"UTC\"}}).trim();const started=Date.parse(lstart+\" UTC\");if(!/^[-a-f0-9]+$/.test(boot)||!Number.isSafeInteger(started)||started<=0)process.exit(4);process.stdout.write(\"darwin:\"+boot+\":\"+started)}catch{process.exit(4)}}else{process.exit(4)}' \"$pid\")";
 
 const REMOTE_RUNNER_IDENTITY_CHECK_SCRIPT =
   'set -eu; identity_path=$1; expected_nonce=$2; expected_runner_id=$3; expected_pid=$4; test -f "$identity_path" && test ! -L "$identity_path" || exit 3; { IFS= read -r nonce; IFS= read -r pid; IFS= read -r started_at; IFS= read -r runner_id; } < "$identity_path"; test "$nonce" = "$expected_nonce" && test "$runner_id" = "$expected_runner_id" && test "$pid" = "$expected_pid" && test -n "$started_at" || exit 4; kill -0 "$pid" 2>/dev/null || exit 3; if test -r "/proc/$pid/cmdline"; then command_line=$(tr "\\000" "\\n" < "/proc/$pid/cmdline"); printf "%s\\n" "$command_line" | grep -Fqx -- "--runner-id" || exit 4; printf "%s\\n" "$command_line" | grep -Fqx -- "$expected_runner_id" || exit 4; fi';
@@ -16376,7 +16865,7 @@ export const REMOTE_RUNNER_CHILD_LAUNCH_SCRIPT =
   'set -eu; identity_path=$1; identity_nonce=$2; runner_instance_id=$3; diagnostics_directory=$4; shift 4; umask 077; ' +
   'test ! -L "$diagnostics_directory"; if test -e "$diagnostics_directory"; then test -d "$diagnostics_directory"; else mkdir -p -- "$diagnostics_directory"; fi; chmod 0700 "$diagnostics_directory"; ' +
   REMOTE_RUNNER_STALE_STATE_FENCE_SCRIPT +
-  'started_at=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"); pid=$$; process_fingerprint=""; if ' +
+  'started_at=$(date -u +"%Y-%m-%dT%H:%M:%S.%3NZ"); case "$started_at" in *N*) started_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ") ;; esac; pid=$$; process_fingerprint=""; if ' +
   REMOTE_RUNNER_PROCESS_FINGERPRINT_SCRIPT +
   '; then :; else process_fingerprint=""; fi; ' +
   // Bounded stderr evidence: rotate an oversized file once, then trim it in place while runnerd runs.
@@ -16407,7 +16896,7 @@ export function parseRemoteRunnerProcessIdentity(
     pid <= 0 ||
     !startedAt ||
     Number.isNaN(new Date(startedAt).getTime()) ||
-    (processStartFingerprint !== undefined && !/^linux:[0-9a-f-]+:[0-9]+$/.test(processStartFingerprint))
+    (processStartFingerprint !== undefined && !/^(?:linux|darwin):[0-9a-f-]+:[0-9]+$/.test(processStartFingerprint))
   ) {
     return null;
   }
@@ -16632,7 +17121,8 @@ async function observeUnansweredRunnerProgress(input: {
 export async function verifyRemoteRunnerOrSettledExit(
   input: Parameters<typeof verifyRemoteRunnerReattachment>[0] & { providerAttempt: number;
     claim: { exitedBeforeSessionOpen?: true; replaceUnansweredRunner?: true };
-    unansweredRunnerProgress?: UnansweredRunnerProgressProbe; admittedAttemptLimit?: number },
+    unansweredRunnerProgress?: UnansweredRunnerProgressProbe; admittedAttemptLimit?: number;
+    controlPlaneRoot?: string },
 ): Promise<Awaited<ReturnType<typeof verifyRemoteRunnerReattachment>> | undefined> {
   const recoveryDeadline = Math.min(input.recoveryDeadline ?? Number.POSITIVE_INFINITY,
     Date.now() + REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS);
@@ -16651,11 +17141,29 @@ export async function verifyRemoteRunnerOrSettledExit(
     const attemptLimit = Math.max(input.admittedAttemptLimit ?? 0, freshBootstrap && input.claim.replaceUnansweredRunner === true
       ? NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT + 1 : NATIVE_PROVIDER_RECOVERY_ATTEMPT_LIMIT);
     if (input.providerAttempt > attemptLimit) throw error;
+    const unconnectedAuthority = diagnostic !== null
+      && ((diagnostic.stage === "runner_state" && diagnostic.reason === "state_read_failed")
+        || (diagnostic.stage === "identity_marker" && diagnostic.reason === "marker_missing"))
+      && target?.kind === "remote" && target.transport === "sandbox" && Boolean(target.runner)
+      && target.sandboxLeaseAcquisition?.outcome !== "replacement"
+      && input.claim.remote.kind !== "plugin_task"
+      && input.claim.remote.providerLeaseId === target.sandboxLeaseAcquisition?.providerLeaseId
+      && input.claim.remote.remoteCwd === target.remoteCwd
+      && input.controlPlaneRoot !== undefined
+      && runnerdStateProvesUnconnectedAuthority(
+        input.controlPlaneRoot,
+        unconnectedAuthorityIdentity(input.identity, input.runId, input.normalizedSessionId),
+      );
+    if (unconnectedAuthority) return undefined;
+    const noTurnCommand = input.controlPlaneRoot !== undefined
+      && runnerdStateProvesNoRemoteTurnCommand(input.controlPlaneRoot);
     const policy: SettledRemoteRunnerExitPolicy = freshBootstrap
       ? "fresh_bootstrap"
       : exitedBeforeSessionOpen
         ? "fresh_start"
-        : "suspended";
+        : noTurnCommand
+          ? "settled_pre_turn"
+          : "suspended";
     await authorizeSettledRemoteRunnerExit({
       error,
       target,
@@ -16852,8 +17360,11 @@ async function waitForRemoteRunnerProcessIdentity(input: {
   nonce: string;
   runnerInstanceId: string;
   requireProcessStartFingerprint?: boolean;
+  waitBudgetMs?: number;
+  readTimeoutMs?: number;
 }): Promise<{ pid: number; startedAt: string; processStartFingerprint?: string }> {
-  let deadline = Date.now() + REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS;
+  let deadline = Date.now() + (input.waitBudgetMs ?? REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS);
+  const readTimeoutMs = input.readTimeoutMs ?? REMOTE_RUNNER_PROCESS_IDENTITY_READ_TIMEOUT_MS;
   const stallDeadline = Date.now() + REMOTE_RUNNER_PLUGIN_STALL_BUDGET_MS;
   while (Date.now() < deadline) {
     const result = await input.runner
@@ -16866,7 +17377,7 @@ async function waitForRemoteRunnerProcessIdentity(input: {
           input.identityPath,
         ],
         bypassSession: true,
-        timeoutMs: 2_000,
+        timeoutMs: readTimeoutMs,
       })
       .catch((error: unknown) => {
         if (isPluginRpcTimeout(error)) deadline = Math.max(deadline, stallDeadline);
@@ -17133,6 +17644,12 @@ export function createRemoteRunnerProcessLauncher(input: {
           nonce: identityNonce,
           runnerInstanceId: input.runnerInstanceId,
           requireProcessStartFingerprint: input.requireProcessStartFingerprint,
+          waitBudgetMs: input.target.transport === "ssh"
+            ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS
+            : REMOTE_RUNNER_PROCESS_IDENTITY_WAIT_MS,
+          readTimeoutMs: input.target.transport === "ssh"
+            ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS
+            : REMOTE_RUNNER_PROCESS_IDENTITY_READ_TIMEOUT_MS,
         });
       } catch {
         const cleanupStartedAtMs = Date.now();
@@ -17182,7 +17699,14 @@ export function createRemoteRunnerProcessLauncher(input: {
           observed = await readRemoteRunnerRecoveryProbe({
             runner,
             stage: "process_verification",
-            deadline: Date.now() + REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS,
+            deadline: Date.now() + (
+              input.target.transport === "ssh"
+                ? REMOTE_RUNNER_SSH_PROCESS_IDENTITY_WAIT_MS
+                : REMOTE_RUNNER_RECOVERY_PROBE_BUDGET_MS
+            ),
+            ...(input.target.transport === "ssh"
+              ? { attemptTimeoutMs: REMOTE_RUNNER_SSH_PROCESS_IDENTITY_READ_TIMEOUT_MS }
+              : {}),
             readOnly: true,
             request: {
               command: "sh",
@@ -17353,6 +17877,8 @@ export async function createRunnerdBackend(input: {
   runnerRemoteCodexPath?: string | null;
   runnerRemoteCodexNpmSpec?: string | null;
   runnerRemoteProviderPackPath?: string | null;
+  preResolvedWakeComments?: { value: Awaited<ReturnType<typeof resolveCurrentWakeCommentsBinding>> };
+  timeController?: ReturnType<typeof createRunPreparationTiming>;
   trace?: NativeRunTrace;
   toolTrace?: NativeToolTrace;
   onLog?: (stream: "stdout" | "stderr", chunk: string) => Promise<void>;
@@ -17464,7 +17990,12 @@ async function prepareRemoteExternalRunner({ input, target, runner, root, identi
     if (input.restartRecovery?.kind === "reattach_remote_runner" && input.controllerPersistence?.runnerArtifact) return;
     if (input.restartRecovery?.kind !== "reattach_remote_runner") {
       if (!input.runnerRemoteBinaryPath?.trim()) {
-        const platform = await runner.execute({ command: "sh", args: ["-c", "uname -s; uname -m"], bypassSession: true, timeoutMs: 10000 });
+        const platform = await runner.execute({
+          command: "sh",
+          args: ["-c", "uname -s; uname -m"],
+          bypassSession: true,
+          timeoutMs: target.transport === "ssh" ? REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS : 10000,
+        });
         const [os, arch] = platform.stdout.trim().split(/\r?\n/);
         if (platform.exitCode !== 0 || platform.timedOut || os !== (process.platform === "darwin" ? "Darwin" : "Linux")
           || ![process.arch === "x64" ? "x86_64" : "aarch64", process.arch].includes(arch)) {
@@ -17566,10 +18097,7 @@ async function createRunnerdBackendWithinSessionClaim(
   sessionScopeId: string,
   retainedTransition?: VerifiedWarmTransitionBinding,
 ): Promise<ManagedRunnerdBackend> {
-  const timeController = createRunPreparationTiming(input.execution.binding.runId, "native.controller");
-  if ("runtimeContext" in input.execution) {
-    await rehydratePinnedInstructionAsset(input.db, input.execution.binding, input.execution.runtimeContext).catch(() => undefined);
-  }
+  const timeController = input.timeController ?? createRunPreparationTiming(input.execution.binding.runId, "native.controller");
   let recoveryPending = retainedTransition !== undefined;
   const target = input.runnerExecutionTarget ?? { kind: "local" as const };
   const remoteTarget = target.kind === "remote" ? target : null;
@@ -17600,21 +18128,8 @@ async function createRunnerdBackendWithinSessionClaim(
       "runner_transport_ineligible: remote process runner is unavailable",
     );
   }
-  const currentWakeComments = await timeController("wake_binding", () => resolveCurrentWakeCommentsBinding(
-    input.db,
-    input.execution.binding,
-  ));
   const pinnedSkills = new Set("runtimeContext" in input.execution ? input.execution.runtimeContext.skills.map((skill) => skill.key) : []);
   const connectorAssignments = input.execution.provider.kind !== "muse" ? connectorToolDefinitionsForSkills(pinnedSkills) : [];
-  const reviewRun = await input.db.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
-    .from(heartbeatRuns).where(and(
-      eq(heartbeatRuns.id, input.execution.binding.runId),
-      eq(heartbeatRuns.companyId, input.execution.binding.companyId),
-    )).limit(1).then((rows) => rows[0]);
-  const nativeReview = readNativeReviewAssignmentContext(reviewRun?.contextSnapshot);
-  if (nativeReview && !await getNativeReviewAssignment(input.db, {
-    ...input.execution.binding, contextSnapshot: nativeReview,
-  })) throw new Error("native_review_assignment_no_longer_available");
   // Native harnesses send dynamic tool calls over authenticated PRP. Keep
   // the assigned gateway on the control plane instead of asking the sandbox to
   // reach the host's HTTP origin (which may be private or loopback-only).
@@ -17636,32 +18151,85 @@ async function createRunnerdBackendWithinSessionClaim(
   let durableState: ReturnType<typeof readDurableState> | undefined;
   let pluginTaskOwner: ReturnType<typeof preparePluginTaskOwner> | undefined;
   const earlyPluginTaskOwner = pluginTask && remoteTarget?.transport === "sandbox" && input.beginRetainedRunAttachment
-    && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery
+    && input.retainedPluginTaskOwner && !input.remoteWarmRecovery && !input.restartRecovery && !input.prepareRunnerEnvironment
     ? pluginTaskOwner = preparePluginTaskOwner().then(prepared => { input.beginRetainedRunAttachment!(); return prepared; })
     : undefined;
-  const [preparedEnvironment, preparedAssignedMcp, preparedPluginTaskOwner] = await Promise.allSettled([
+  const [
+    ,
+    preparedWakeComments,
+    preparedReviewRun,
+    preparedEnvironment,
+    preparedAssignedMcp,
+    preparedPluginTaskOwner,
+    preparedDotAttachmentActor,
+    preparedMuseAuthorizingUserId,
+  ] = await Promise.allSettled([
+    "runtimeContext" in input.execution
+      ? rehydratePinnedInstructionAsset(input.db, input.execution.binding, input.execution.runtimeContext).catch(() => undefined)
+      : Promise.resolve(undefined),
+    input.preResolvedWakeComments
+      ? Promise.resolve(input.preResolvedWakeComments.value)
+      : timeController("wake_binding", () => resolveCurrentWakeCommentsBinding(
+          input.db,
+          input.execution.binding,
+        )),
+    input.db.select({ contextSnapshot: heartbeatRuns.contextSnapshot })
+      .from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.id, input.execution.binding.runId),
+        eq(heartbeatRuns.companyId, input.execution.binding.companyId),
+      )).limit(1).then((rows) => rows[0]),
     Promise.resolve().then(() => input.prepareRunnerEnvironment?.() ?? input.runnerEnvironment),
-    Promise.resolve().then(() => !nativeReview && !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
-      ? timeController("assigned_mcp", () => createAssignedMcpTools({
-        gateway: getAssignedMcpGateway(input.db),
-        gatewayPublicId: assignedGatewayPublicId!,
-        bearerToken: assignedMcpToken,
-        companyId: input.execution.binding.companyId,
-        workMode: input.execution.task.workMode,
-        ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
-      }))
+    Promise.resolve().then(() => !firstPartyOnly && !museRuntime && assignedMcpUrl && assignedMcpToken
+      ? timeController("assigned_mcp", () => withToolDiscoveryScope(
+        input.db,
+        {
+          companyId: input.execution.binding.companyId,
+          agentId: input.execution.binding.agentId,
+          runId: input.execution.binding.runId,
+        },
+        () => createAssignedMcpTools({
+          gateway: getAssignedMcpGateway(input.db),
+          gatewayPublicId: assignedGatewayPublicId!,
+          bearerToken: assignedMcpToken,
+          companyId: input.execution.binding.companyId,
+          workMode: input.execution.task.workMode,
+          ...(input.execution.provider.kind === "opencode" ? { delivery: "on_demand" as const } : {}),
+        }),
+      ))
       : undefined),
     earlyPluginTaskOwner,
+    input.execution.schema === "paperclip.native-execution-input.v6"
+      ? input.db.select({ config: agents.adapterConfig }).from(agents).where(and(
+          eq(agents.id, input.execution.binding.agentId), eq(agents.companyId, input.execution.binding.companyId),
+        )).limit(1).then(rows => rows[0])
+      : Promise.resolve(undefined),
+    input.execution.provider.kind === "muse"
+      ? museRunnerBroker(input.db).authorizingUserIdForBinding(input.execution.provider.binding)
+      : Promise.resolve(undefined),
   ]);
-  if (preparedEnvironment.status === "rejected") throw preparedEnvironment.reason;
-  if (preparedAssignedMcp.status === "rejected") throw preparedAssignedMcp.reason;
-  if (preparedPluginTaskOwner.status === "rejected") throw preparedPluginTaskOwner.reason;
+  const releaseUnusedAssignedMcp = () => {
+    if (preparedAssignedMcp.status === "fulfilled") preparedAssignedMcp.value?.close?.();
+  };
+  if (preparedWakeComments.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedWakeComments.reason; }
+  if (preparedReviewRun.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedReviewRun.reason; }
+  const currentWakeComments = preparedWakeComments.value;
+  const reviewRun = preparedReviewRun.value;
+  const nativeReview = readNativeReviewAssignmentContext(reviewRun?.contextSnapshot);
+  if (nativeReview) {
+    releaseUnusedAssignedMcp();
+    if (!await getNativeReviewAssignment(input.db, {
+      ...input.execution.binding, contextSnapshot: nativeReview,
+    })) throw new Error("native_review_assignment_no_longer_available");
+  }
+  if (preparedEnvironment.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedEnvironment.reason; }
+  if (!nativeReview && preparedAssignedMcp.status === "rejected") throw preparedAssignedMcp.reason;
+  if (preparedPluginTaskOwner.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedPluginTaskOwner.reason; }
+  if (preparedDotAttachmentActor.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedDotAttachmentActor.reason; }
+  if (preparedMuseAuthorizingUserId.status === "rejected") { releaseUnusedAssignedMcp(); throw preparedMuseAuthorizingUserId.reason; }
   const runnerEnvironment = preparedEnvironment.value;
-  const assignedMcpTools = preparedAssignedMcp.value;
-  const dotAttachmentActor = input.execution.schema === "paperclip.native-execution-input.v6"
-    ? await input.db.select({ config: agents.adapterConfig }).from(agents).where(and(
-        eq(agents.id, input.execution.binding.agentId), eq(agents.companyId, input.execution.binding.companyId),
-      )).limit(1).then(rows => rows[0]) : undefined;
+  const assignedMcpTools = nativeReview ? undefined : (preparedAssignedMcp.status === "fulfilled" ? preparedAssignedMcp.value : undefined);
+  const dotAttachmentActor = preparedDotAttachmentActor.value;
+  const museAuthorizingUserId = preparedMuseAuthorizingUserId.value;
   input.executionContext?.signal.throwIfAborted();
   const authority = new PaperclipRunnerToolAuthority(input.db, {
     apiUrl: resolveLocalRuntimeApiUrl(),
@@ -17688,8 +18256,7 @@ async function createRunnerdBackendWithinSessionClaim(
     dotRuntime: input.execution.schema === "paperclip.native-execution-input.v6",
     firstPartyOnly,
     museRuntime,
-    externalAuthorizingUserId: input.execution.provider.kind === "muse"
-      ? await museRunnerBroker(input.db).authorizingUserIdForBinding(input.execution.provider.binding) : undefined,
+    externalAuthorizingUserId: museAuthorizingUserId,
     assertBridgeAuthority: input.execution.schema === "paperclip.native-execution-input.v6" || input.execution.schema === "paperclip.native-execution-input.v8" ? (database = input.db) => assertExternalNativeRunAuthority(input.db, input.execution, database) : undefined,
     workspaceRoot: cloudArtifactRoot ?? input.dotWorkspaceRoot ?? remoteTarget?.remoteCwd ?? input.execution.workspace.cwd ?? undefined,
     executionTargetKind: target.kind,
@@ -17699,6 +18266,19 @@ async function createRunnerdBackendWithinSessionClaim(
       : imageGenerationBindingForRun({ providerKind: input.execution.provider.kind, contextSnapshot: reviewRun?.contextSnapshot }),
     readRemoteWorkspaceFile: !pluginTask && remoteTarget && remoteCommandRunner
       ? (file) => readVerifiedRemoteWorkspaceFile({ runner: remoteCommandRunner, workspaceRoot: remoteTarget.remoteCwd, ...file })
+      : undefined,
+    readRemoteApiFile: !pluginTask && remoteTarget && remoteCommandRunner
+      ? (filePath, maxBytes) => readRemoteWorkspaceApiFile({ runner: remoteCommandRunner, workspaceRoot: remoteTarget.remoteCwd, filePath, maxBytes })
+      : undefined,
+    streamRemoteApiFile: !pluginTask && remoteTarget && remoteCommandRunner
+      ? (filePath, maxBytes, onBytesWritten) =>
+          streamRemoteWorkspaceFileToTemp({
+            runner: remoteCommandRunner,
+            workspaceRoot: remoteTarget.remoteCwd,
+            filePath,
+            maxBytes,
+            onBytesWritten,
+          })
       : undefined,
     currentWakeComments: currentWakeComments ?? undefined,
     chatAttachmentReadScope: input.chatAttachmentReadScope,
@@ -18779,9 +19359,19 @@ async function createRunnerdBackendWithinSessionClaim(
 
   const retainsFreshBootstrapRunnerState = async (): Promise<boolean> => {
     if (!remoteCommandRunner || !remoteStateDirectory || !durableIdentity) return false;
+    if (runnerdStateProvesUnconnectedAuthority(
+      root,
+      unconnectedAuthorityIdentity(durableIdentity, input.execution.binding.runId, nativeSessionKey(input.execution)),
+    )) {
+      return true;
+    }
     const runnerState = await readRemoteRunnerState({ runner: remoteCommandRunner, stateDirectory: remoteStateDirectory });
+    if (!REMOTE_RUNNER_IDENTITY_FIELDS.every(field => runnerState[field] === durableIdentity[field])) {
+      return false;
+    }
     return runnerStateRequestsFreshBootstrap(runnerState)
-      && REMOTE_RUNNER_IDENTITY_FIELDS.every(field => runnerState[field] === durableIdentity[field]);
+      || (runnerdStateProvesNoRemoteTurnCommand(root)
+        && runnerStateMatchesSettledExitPolicy(runnerState, "settled_pre_turn"));
   };
 
   const claimUntouchedRemoteSession = async (): Promise<boolean> => {
@@ -19417,7 +20007,7 @@ async function createRunnerdBackendWithinSessionClaim(
                     sourcePath,
                     targetPath,
                     mode: 0o700,
-                    excludeEntries: directory.excludeEntries,
+                    excludeEntries: remoteHarnessBackupExcludeEntries(directory),
                   });
                   if (!existsSync(targetPath)) {
                     throw new Error("runner_harness_state_mismatch: checkpoint_directory_missing");
@@ -19759,10 +20349,13 @@ async function createRunnerdBackendWithinSessionClaim(
           runId: input.execution.binding.runId,
           normalizedSessionId: nativeSessionKey(input.execution),
           providerAttempt: input.restartRecovery.providerAttempt,
+          controlPlaneRoot: root,
           unansweredRunnerProgress: {
             controllerAckedSourceSeq: readRunnerdControllerAckedSourceSeq(root),
             onReplace: () => { replacesUnansweredLiveRunner = true; },
           },
+        }).catch(error => {
+          throw withRemoteRunnerTurnProof(error, root);
         })
       : target.kind === "local" && localRecoveryProcess
         ? {
@@ -19953,6 +20546,7 @@ async function createRunnerdBackendWithinSessionClaim(
           : {}),
         ...(expectedProviderPackManifest && activeRemoteProviderPackRoot
           ? {
+              providerPackRoot: activeRemoteProviderPackRoot,
               providerNodeCommand: posix.join(
                 activeRemoteProviderPackRoot,
                 expectedProviderPackManifest.payload.artifacts.nodeCommand.path,
@@ -19987,6 +20581,7 @@ async function createRunnerdBackendWithinSessionClaim(
             }
           : {}),
         ...(openCodeLaunchArtifacts ? {
+          providerPackRoot: openCodeLaunchArtifacts.root,
           providerNodeCommand: openCodeLaunchArtifacts.paths.nodeCommand,
           providerNodeCommandSha256: expectedProviderPackManifest!.payload.artifacts.nodeCommand.sha256,
           opencodeCommand: openCodeLaunchArtifacts.paths.opencodeExecutable,
@@ -20307,6 +20902,9 @@ async function createRunnerdBackendWithinSessionClaim(
       } catch (error) { cursorCloudRuntime?.unregister(); throw error; }
     },
     openReplacementSession: async (sessionInput, previous) => {
+      if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
+        throw new NativeControllerDetachedForRestartError();
+      }
       const reattachClaim = input.restartRecovery?.kind === "reattach_remote_runner" ? input.restartRecovery : null;
       if (!reattachClaim && input.remoteWarmRecovery) {
         throw new Error("native_runner_replacement_requires_fresh_launch");
@@ -20325,6 +20923,9 @@ async function createRunnerdBackendWithinSessionClaim(
           throw new Error(`native_runner_replacement_${verifiedStagedStop}`);
         }
       }
+      if (nativeRunsDetachingForRestart.has(input.execution.binding.runId)) {
+        throw new NativeControllerDetachedForRestartError();
+      }
       await measureNativeRunnerSpan(
         input.trace,
         "provider.session.archive_before_replacement",
@@ -20337,6 +20938,8 @@ async function createRunnerdBackendWithinSessionClaim(
         const { remote: _remote, stagedAttachment: _staged, ...claim } = reattachClaim;
         const fresh = await createRunnerdBackendWithinSessionClaim({
           ...input,
+          runnerEnvironment,
+          prepareRunnerEnvironment: undefined,
           remoteWarmRecovery: undefined,
           restartRecovery: { ...claim, kind: "bootstrap_incomplete" },
         }, sessionScopeId);
@@ -20522,6 +21125,8 @@ export function createRemoteNativeArtifactPreparation(input: {
     };
     const prepareRunner = async () => {
       let runnerArtifactPrepared = false;
+      let uploadedRunner = false;
+      let controllerRunnerDigest: string | null = null;
       if (
         input.reuseRetainedRunner === true &&
         existsSync(controllerRunnerBinary)
@@ -20569,6 +21174,44 @@ export function createRemoteNativeArtifactPreparation(input: {
           }
         }
       }
+      if (!runnerArtifactPrepared && remoteTarget.transport === "ssh" && controllerArtifactAvailable) {
+        controllerRunnerDigest = await cachedFileSha256(controllerRunnerBinary);
+        const cachedRunner = await measureNativeRunnerSpan(
+          input.trace,
+          "runner.artifact.cache_lookup",
+          () => discoverCachedSshRunner({
+            runner: remoteCommandRunner,
+            cwd: remoteTarget.remoteCwd,
+            digest: controllerRunnerDigest!,
+          }),
+        );
+        if (cachedRunner) {
+          try {
+            await measureNativeRunnerSpan(
+              input.trace,
+              "runner.artifact.verify_cached",
+              () => verifyRemoteRunner(requiredMode, cachedRunner),
+            );
+            await measureNativeRunnerSpan(
+              input.trace,
+              "runner.artifact.install_cached",
+              () => installCachedSshRunner({
+                runner: remoteCommandRunner,
+                cwd: remoteTarget.remoteCwd,
+                cachedPath: cachedRunner,
+                targetPath: remoteBinary,
+              }),
+            );
+            runnerArtifactPrepared = true;
+            await input.onLog?.(
+              "stderr",
+              "[paperclip-runner] reusing cached runnerd from the SSH host\n",
+            );
+          } catch {
+            runnerArtifactPrepared = false;
+          }
+        }
+      }
       if (!runnerArtifactPrepared) {
         const sourceBinary = controllerRunnerBinary;
         if (!existsSync(sourceBinary)) {
@@ -20580,7 +21223,7 @@ export function createRemoteNativeArtifactPreparation(input: {
             args: ["-c", "uname -s; uname -m"],
             cwd: remoteTarget.remoteCwd,
             bypassSession: true,
-            timeoutMs: 10_000,
+            timeoutMs: remoteTarget.transport === "ssh" ? REMOTE_SSH_PLATFORM_PROBE_TIMEOUT_MS : 10_000,
           });
           const [remoteOs = "", remoteArch = ""] = platform.stdout
             .trim()
@@ -20618,10 +21261,20 @@ export function createRemoteNativeArtifactPreparation(input: {
           targetPath: remoteBinary,
           mode: 0o700,
         });
+        uploadedRunner = true;
       }
       await measureNativeRunnerSpan(input.trace, "runner.artifact.verify", () =>
         verifyRemoteRunner(requiredMode, undefined, true),
       );
+      if (uploadedRunner && remoteTarget.transport === "ssh" && controllerArtifactAvailable) {
+        controllerRunnerDigest ??= await cachedFileSha256(controllerRunnerBinary);
+        await populateCachedSshRunner({
+          runner: remoteCommandRunner,
+          cwd: remoteTarget.remoteCwd,
+          sourceBinary: remoteBinary,
+          digest: controllerRunnerDigest,
+        });
+      }
     };
     const prepareHarness = async () => {
       if (remoteCodexBinary && explicitRemoteCodex) {

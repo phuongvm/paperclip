@@ -1819,6 +1819,7 @@ export type {
   PluginManagedSkillResolution,
   PluginManagedResourceKind,
   PluginManagedResourceRef,
+  IssuePluginChatEmbed,
   PluginUiSlotDeclaration,
   PluginLauncherActionDeclaration,
   PluginLauncherRenderDeclaration,
@@ -2167,6 +2168,7 @@ export {
   addProjectAccessMemberSchema,
   createProjectWorkspaceSchema,
   updateProjectWorkspaceSchema,
+  isProjectWorkspaceSourceConfigured,
   type CreateProject,
   type UpdateProject,
   type AddProjectAccessMember,
@@ -3148,6 +3150,8 @@ export { resolveAgentInstructionCandidateSchema, type ResolveAgentInstructionCan
 
 export { isHeartbeatRunVisibleInMine, latestFailedRunsByAgent } from "./heartbeat-inbox.js";
 export * from "./browser-use.js";
+export * from "./schema-runtime.js";
+export * from "./sandboxed-frame.js";
 
 export * from "./types/skill-source.js";
 export * from "./validators/skill-source.js";
@@ -3273,3 +3277,6 @@ export * from "./oauth-code-input.js";
 export * from "./types/records.js";
 export * from "./validators/records.js";
 export * from "./records-schema.js";
+export * from "./types/coordination.js";
+export * from "./validators/coordination.js";
+export * from "./coordination-cel.js";

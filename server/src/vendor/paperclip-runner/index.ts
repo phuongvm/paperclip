@@ -138,6 +138,7 @@ export const SemanticToolOutcomeUnknownError = runner.SemanticToolOutcomeUnknown
 export const dispatchToolCallback = runner.dispatchToolCallback;
 export const recoverToolCallback = runner.recoverToolCallback;
 export const toolCallbackOwnedByThisProcess = runner.toolCallbackOwnedByThisProcess;
+export const toolCallbackRunningInThisProcess = runner.toolCallbackRunningInThisProcess;
 export type SemanticInputAdmission = import("@paperclipai/paperclip-runner").SemanticInputAdmission;
 export const PaperclipSemanticDispatcher = runner.PaperclipSemanticDispatcher;
 export const CAPABILITY_SEMANTIC_TOOL_CATALOG =
@@ -273,3 +274,4 @@ export const CursorCloudClient = runner.CursorCloudClient;
 export const parseNativeCursorCloudConfig = runner.parseNativeCursorCloudConfig;
 
 export const archiveCursorCloudSessionCheckpoint = runner.archiveCursorCloudSessionCheckpoint;
+export const materializeNativeRuntimeSkills = runner.materializeNativeRuntimeSkills;

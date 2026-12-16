@@ -1,4 +1,5 @@
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { assertSupportSessionMayUseConnections, googleConnectionIdsAmong, isCloudSupportSession } from "../services/cloud-support-session.js";
 import { isCrossSiteOAuthCallbackNavigation, oauthCallbackInterstitialHtml } from "../lib/oauth-browser-return.js";
 import { normalizeOAuthProviderError } from "../services/tool-access/oauth/provider-errors.js";
 import { aiConnectionRouterPluginKey, isSamePaperclipInstance, paperclipPeerFromMcpUrl } from "@paperclipai/shared";
@@ -1078,6 +1079,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
     // a contradictory `grantKind: "user"` here could otherwise let a creator
     // replace the credential behind an existing organization grant.
     const retainedConnectionId = req.body.resumeConnectionId ?? req.body.reconnectConnectionId;
+    await assertSupportSessionMayUseConnections(db, req.actor, companyId, [{ connectionId: retainedConnectionId }]);
     const resumedConnection = retainedConnectionId
       ? await svc.getConnection(retainedConnectionId, companyId)
       : null;
@@ -1478,6 +1480,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       throw badRequest("Invalid or expired OAuth state");
     }
     const pendingConnection = await svc.getConnection(pendingState.connectionId, pendingState.companyId);
+    await assertSupportSessionMayUseConnections(db, req.actor, pendingConnection.companyId, [{ connectionId: pendingConnection.id }]);
     const pendingConnectionIntent = await isConnectionIntent(pendingState.interactionId);
     if (pendingState.subjectUserId && pendingState.subjectUserId === req.actor.userId) {
       await assertToolConnectionAccess(req, pendingConnection);
@@ -1632,6 +1635,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       throw badRequest("Invalid or expired Vercel Connect state");
     }
     const pendingConnection = await svc.getConnection(pendingState.connectionId, pendingState.companyId);
+    await assertSupportSessionMayUseConnections(db, req.actor, pendingConnection.companyId, [{ connectionId: pendingConnection.id }]);
     const pendingConnectionIntent = await isConnectionIntent(pendingState.interactionId);
     if (pendingState.subjectUserId && pendingState.subjectUserId === req.actor.userId) {
       await assertToolConnectionAccess(req, pendingConnection);
@@ -1741,6 +1745,7 @@ function connectorEnrollmentPrincipal(req: Request): string {
       throw badRequest("Invalid or expired OAuth state");
     }
     const pendingConnection = await svc.getConnection(pendingState.connectionId, pendingState.companyId);
+    await assertSupportSessionMayUseConnections(db, req.actor, pendingConnection.companyId, [{ connectionId: pendingConnection.id }]);
     const pendingConnectionIntent = await isConnectionIntent(pendingState.interactionId);
     if (!pendingState.subjectUserId) {
       if (!await isToolConnectionManagerQuiet(req, pendingConnection.companyId)) {
@@ -2201,8 +2206,10 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoardOrAgent(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const connections = await svc.listConnections(companyId, connectionRequestUserId(req) ?? undefined);
-    const canManageConnections = await isToolConnectionManagerQuiet(req, companyId);
+    const [{ connections, total }, canManageConnections] = await Promise.all([
+      svc.listConnectionsWithTotal(companyId, connectionRequestUserId(req) ?? undefined),
+      isToolConnectionManagerQuiet(req, companyId),
+    ]);
     let visible = filterVisibleToolConnections(connections, { userId: connectionRequestUserId(req), canManageConnections });
     if (req.actor.type === "agent") {
       const management = connectionManagementService(db);
@@ -2216,11 +2223,16 @@ function connectorEnrollmentPrincipal(req: Request): string {
       res.json({ connections: visible });
       return;
     }
+    if (isCloudSupportSession(req.actor)) {
+      // Support can see that Google is connected, never Google's own words
+      // about the owner's account.
+      const google = await googleConnectionIdsAmong(db, companyId, visible.map(connection => connection.id));
+      visible = visible.map(connection => google.has(connection.id) ? { ...connection, healthMessage: null, lastError: null } : connection);
+    }
     // How many of the company's connections this response leaves out: another
     // person's draft, or a connector whose plugin is unavailable. A board
     // reader that must know every source (the session replay privacy check)
     // treats any hidden row as unknown.
-    const total = await svc.countConnections(companyId);
     res.json({ connections: visible, hiddenCount: Math.max(0, total - visible.length) });
   });
 
@@ -3000,11 +3012,24 @@ function connectorEnrollmentPrincipal(req: Request): string {
     assertBoard(req);
     const companyId = req.params.companyId as string;
     assertCompanyAccess(req, companyId);
-    const connections = await svc.listConnections(companyId, connectionRequestUserId(req) ?? undefined);
-    const canManageConnections = await isToolConnectionManagerQuiet(req, companyId);
-    const visible = filterVisibleToolConnections(connections, { userId: connectionRequestUserId(req), canManageConnections });
+    const [connections, canManageConnections] = await Promise.all([
+      svc.listConnectionsForVisibility(companyId),
+      isToolConnectionManagerQuiet(req, companyId),
+    ]);
+    const visibleIds = filterVisibleToolConnections(connections, {
+      userId: connectionRequestUserId(req),
+      canManageConnections,
+    })
+      .filter((connection) =>
+        connection.status !== "archived"
+        && connection.transport !== "runtime_auth")
+      .map((connection) => connection.id);
     res.setHeader("Cache-Control", "private, max-age=300");
-    res.json({ icons: await listCompanyProviderToolIcons(db, companyId, visible.map(connection => connection.id)) });
+    res.json({
+      icons: visibleIds.length > 0
+        ? await listCompanyProviderToolIcons(db, companyId, visibleIds)
+        : [],
+    });
   });
 
   router.get("/tool-connections/:connectionId/activity", managementGuard("connections:audit", "GET /tool-connections/:connectionId/activity", { personal: true }), async (req, res) => {

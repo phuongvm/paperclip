@@ -164,7 +164,7 @@ beforeEach(() => {
       return json({ status: "ok", deploymentMode: "local_trusted", localAiLoginSupported: true,
         onboardingModels: { grok_local: ["grok-first", "grok-second"] } });
     }
-    if (path === "/api/adapters") return json(["claude_local", "codex_local", "grok_local"].map((type) => ({
+    if (path === "/api/adapters") return json(["claude_local", "codex_local", "grok_local", "hermes_local"].map((type) => ({
       type, label: type, source: "builtin", modelsCount: 0, loaded: true, disabled: false, capabilities: {},
       ...(type === "codex_local" ? { defaultRunner: "legacy", supportedRunners: ["legacy"] } : {}),
     })));
@@ -217,13 +217,14 @@ function sourceTiles() {
 }
 
 describe("OnboardingWizard model sources", () => {
-  it("offers Grok as a model source next to Claude and Codex", async () => {
+  it("offers Grok and Hermes as model sources next to Claude and Codex", async () => {
     await reachModelSourceStep();
 
     expect(sourceTiles().map((tile) => tile.textContent)).toEqual([
-      "ClaudeSubscription",
-      "OpenAISubscription",
-      "GrokSubscription",
+      "Claude",
+      "OpenAI",
+      "Grok",
+      "Hermes",
     ]);
   });
 
@@ -231,7 +232,45 @@ describe("OnboardingWizard model sources", () => {
     disabledAdapterTypes = new Set(["grok_local"]);
     await reachModelSourceStep();
 
-    expect(sourceTiles().map((tile) => tile.textContent)).toEqual(["ClaudeSubscription", "OpenAISubscription"]);
+    expect(sourceTiles().map((tile) => tile.textContent)).toEqual(["Claude", "OpenAI", "Hermes"]);
+  });
+
+  it("connects Hermes in api mode with optional blank API key without subscription login", async () => {
+    await reachModelSourceStep();
+
+    const hermes = sourceTiles().find((tile) => tile.textContent?.includes("Hermes"))!;
+    act(() => hermes.click());
+    await flushQueries(15);
+
+    expect(document.body.textContent).toContain(
+      "Connect using your local Hermes configuration or provide an API key",
+    );
+    expect(
+      [...document.querySelectorAll("button")].find((btn) =>
+        btn.textContent?.includes("Use subscription instead"),
+      ),
+    ).toBeUndefined();
+
+    const connectBtn = [...document.querySelectorAll<HTMLButtonElement>("button")].find(
+      (btn) => btn.textContent?.trim() === "Connect",
+    );
+    expect(connectBtn).toBeDefined();
+    expect(connectBtn!.disabled).toBe(false);
+
+    act(() => connectBtn!.click());
+    await flushQueries(20);
+
+    expect(mockLocalLoginConnect).not.toHaveBeenCalled();
+    expect(mockTestEnvironment).toHaveBeenCalledWith(
+      "company-1",
+      "hermes_local",
+      expect.objectContaining({ adapterConfig: expect.any(Object) }),
+      expect.any(Object),
+    );
+    expect(mockAgentsHire).toHaveBeenCalledWith(
+      "company-1",
+      expect.objectContaining({ adapterType: "hermes_local" }),
+    );
   });
 
   it("connects a Grok subscription automatically and falls back to the next preferred model", async () => {
