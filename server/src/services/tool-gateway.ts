@@ -1,5 +1,6 @@
+import { assertCredentialDestination } from "./connection-credential-destination.js";
 import { assertAgentToolAssignmentInteractions } from "./connection-management.js";
-import { googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
+import { assertSupportSessionMayMintCredentials, googleConnectionIdsAmong, SUPPORT_SESSION_GOOGLE_DATA_CODE, supportSessionGoogleDataRestricted } from "./cloud-support-session.js";
 import {
   AwsMcpCredentialError,
   isAwsMcpConnection,
@@ -67,7 +68,11 @@ import { mcpAppCallToolResult, recordMcpAppView } from "./mcp-app-views.js";
 import { slackToolsForSession } from "./connectors/slack-catalog.js";
 import { boundRunIssueIdSql } from "./run-task-binding.js";
 import { executeSlackTool } from "./connectors/slack.js";
-import { githubGuestBotConnectionForSession, githubBotToolsForSession } from "./chat-github-tools.js";
+import {
+  GITHUB_DURABLE_PUBLICATION_TOOLS,
+  githubGuestBotConnectionForSession,
+  githubBotToolsForSession,
+} from "./chat-github-tools.js";
 import { githubChatReviewService, type StopSupersededGitHubReviewRun } from "./chat-github-reviews.js";
 import { runIdentityContexts } from "@paperclipai/db";
 import { executeSpekoVoiceTool, spekoToolsForSession } from "./voice/speko-agent-tools.js";
@@ -4883,6 +4888,16 @@ export function createToolGatewayService(
     return connectionGrantCredentialRef(grant, ref);
   }
 
+  async function assertGatewayCredentialDestination(connection: typeof toolConnections.$inferSelect) {
+    try {
+      await assertCredentialDestination(db, connection);
+    } catch (error) {
+      if (error instanceof HttpError) throw new ToolGatewayHttpError(error.status, error.message,
+        String(asRecord(error.details)?.code ?? "credential_destination_changed"), asRecord(error.details) ?? {});
+      throw error;
+    }
+  }
+
   async function resolveGrantSecretValue(
     session: ToolGatewaySession,
     connection: typeof toolConnections.$inferSelect,
@@ -5150,6 +5165,7 @@ export function createToolGatewayService(
       (connection.config.sourceTemplateKey === "github" ||
         connection.transportConfig?.sourceTemplateKey === "github");
     try {
+      await assertGatewayCredentialDestination(connection);
       const captured = githubOperationCredentials.get(session);
       const headers =
         !resolveOptions.forceRefresh && captured?.grant.id === grant.id
@@ -9947,6 +9963,7 @@ export function createToolGatewayService(
   }
 
   async function insertNamedGatewayToken(input: NamedGatewayTokenInput, pendingReveal: boolean) {
+    assertSupportSessionMayMintCredentials(input.managementContext?.actor);
     await input.managementContext?.reauthorize();
     const [gateway] = await db
       .select()
@@ -14120,7 +14137,7 @@ export function createToolGatewayService(
       if (session.runId && session.issueId && tool.connectionId && tool.risk !== "read" &&
           // This owner has an exact publication receipt/reconciliation protocol.
           !(tool.providerType === "paperclip_github_chat" &&
-            ["comment", "update_comment", "submit_review"].includes(tool.upstreamToolName ?? ""))) {
+            (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? ""))) {
         const unresolved = await unresolvedRecoveryToolInvocation(db, {
           companyId: session.companyId, issueId: session.issueId, runId: session.runId,
           connectionId: tool.connectionId, toolName: tool.name, risk: tool.risk,
@@ -14139,7 +14156,7 @@ export function createToolGatewayService(
         });
         if (replay?.matched) {
           let replayResult: unknown = replay.result;
-          if (tool.providerType === "paperclip_github_chat" && ["comment", "update_comment", "submit_review"].includes(tool.upstreamToolName ?? "")) {
+          if (tool.providerType === "paperclip_github_chat" && (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "")) {
             const access = await policyService.decide(policyInputForTool({ session, tool, parameters: effectiveParameters, consumeRateLimit: false }));
             if (!access.allowed && access.decision !== "require_approval")
               throw new ToolGatewayHttpError(policyErrorStatus(access), access.explanation, access.reasonCode);
@@ -14583,7 +14600,8 @@ export function createToolGatewayService(
           : false;
         const gitHubPublicationReplay = recorded.replayed &&
           tool.providerType === "paperclip_github_chat" &&
-          ["begin_review", "comment", "update_comment", "submit_review"].includes(tool.upstreamToolName ?? "") &&
+          (tool.upstreamToolName === "begin_review" ||
+            (GITHUB_DURABLE_PUBLICATION_TOOLS as readonly string[]).includes(tool.upstreamToolName ?? "")) &&
           recorded.invocation.approvalState === "not_required";
         const gitHubReplayPolicyAllowed = accessDecision.allowed;
         const gitHubReplayBindingMatches =

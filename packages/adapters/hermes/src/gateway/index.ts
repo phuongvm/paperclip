@@ -7,6 +7,7 @@ import {
   refreshHermesGatewayModels,
   sessionCodec,
   testEnvironment,
+  type HermesGatewayNetwork,
 } from "./server/index.js";
 
 export const type = ADAPTER_TYPE;
@@ -66,11 +67,12 @@ Security guidance:
 - Keep the default issue-scoped session strategy unless shared agent memory is intentional.
 `;
 
-export function createServerAdapter(): ServerAdapterModule {
+export function createServerAdapter(options: { network?: () => HermesGatewayNetwork | undefined } = {}): ServerAdapterModule {
   return {
     type,
-    execute,
-    testEnvironment,
+    startsNoHostProcess: true,
+    execute: (ctx) => execute(ctx, options.network?.()),
+    testEnvironment: (ctx) => testEnvironment(ctx, options.network?.()),
     sessionCodec,
     sessionManagement,
     models,

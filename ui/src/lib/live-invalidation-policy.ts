@@ -708,15 +708,22 @@ function isInitialOpenFreshSkippableQuery(
     startsWithQueryKey(queryKey, ["approvals", companyId]) ||
     startsWithQueryKey(queryKey, queryKeys.access.joinRequests(companyId)) ||
     startsWithQueryKey(queryKey, queryKeys.inboxDismissals(companyId)) ||
-    startsWithQueryKey(queryKey, queryKeys.recentTasks.all(companyId))
+    startsWithQueryKey(queryKey, queryKeys.recentTasks.all(companyId)) ||
+    startsWithQueryKey(queryKey, ["tools", companyId]) ||
+    startsWithQueryKey(queryKey, ["tools", "connection"]) ||
+    startsWithQueryKey(queryKey, ["tools", "gateways", companyId]) ||
+    startsWithQueryKey(queryKey, ["issues", "live-runs"]) ||
+    startsWithQueryKey(queryKey, ["issues", "active-run"]) ||
+    startsWithQueryKey(queryKey, ["agents", "detail"]) ||
+    startsWithQueryKey(queryKey, ["plugin-chat-embeds"])
   );
 }
 
 /**
  * Predicate for the first healthy socket open right after mount (never for
  * reconnects or tab returns). Keeps per-entity and stale queries reconciled
- * while skipping static, derived, in-flight, and freshly booted company-wide
- * reads that just loaded during page boot.
+ * across the read-before-subscribe gap while skipping static, derived,
+ * in-flight, and freshly booted company-wide or attention reads.
  */
 export function shouldReconcileOnInitialHealthyOpen(
   companyId: string,

@@ -1,10 +1,15 @@
 import { runWorkPreview } from "./heartbeat/run-work-preview.js";
-import { dashboardActivityCondition, dashboardAuditConversationCondition } from "./responsibility-privacy.js";
+import { dashboardActivityCondition, dashboardAuditConversationCondition, isDashboardActivity } from "./responsibility-privacy.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { skillAccessService } from "./skill-access.js";
 import { credentialAccessConnectionNameSql } from "./credential-access-visibility.js";
 import { acceptedFirstTurnCommentIdsSql } from "./queued-comment-delivery.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
+import {
+  buildMatchedRunsForIssuesSubquery,
+  buildRankedActivityForIssuesSubquery,
+  queryActivityInputFactsForIssues,
+} from "./activity-issue-queries.js";
 import { and, asc, desc, eq, inArray, isNull, or, sql, type SQL } from "drizzle-orm";
 import { unionAll } from "drizzle-orm/pg-core";
 import type { Db } from "@paperclipai/db";
@@ -28,7 +33,7 @@ import {
 } from "@paperclipai/db";
 import { hasWorkspaceRestoreFailure, safeWorkspaceRestorePath, ISSUE_CONTINUATION_SUMMARY_DOCUMENT_KEY, normalizeRunFailureCause, RUN_FAILURE_CAUSE_MAX_LENGTH } from "@paperclipai/shared";
 import { logger } from "../middleware/logger.js";
-import { inUuidArray, textAsUuid } from "../database-id-filter.js";
+import { inUuidArray, sqlPositiveIntLiteral, textAsUuid } from "../database-id-filter.js";
 import { visibleIssueCondition } from "./issue-visibility.js";
 import { classifyRunLiveness } from "./run-liveness.js";
 import { missingRunLivenessCandidatesQuery } from "./run-liveness-backfill-query.js";
@@ -40,6 +45,7 @@ export interface ActivityFilters {
   entityId?: string;
   limit?: number;
   readCondition?: SQL<boolean>;
+  skillCondition?: SQL;
   dashboardUserId?: string | null;
 }
 
@@ -586,55 +592,53 @@ export function activityService(db: Db) {
 
   return {
     list: async (filters: ActivityFilters) => {
-      const conditions = [
-        eq(activityLog.companyId, filters.companyId),
-        await skillAccessService(db).activityCondition(filters.companyId, filters.entityType),
-        dashboardActivityCondition(filters.dashboardUserId),
-        dashboardAuditConversationCondition(filters.dashboardUserId),
-        sql<boolean>`${activityLog.entityType} <> 'case'`,
-      ];
+      if (filters.entityType === "case") return [];
       const limit = normalizeActivityLimit(filters.limit);
+      const limitLiteral = sqlPositiveIntLiteral(limit);
+      const joinsIssues = !filters.entityType || filters.entityType === "issue";
+      const needsDashboardActivityFilter = !filters.entityType || isDashboardActivity(filters.entityType);
+      const needsConversationFilter = !filters.entityType
+        || ["issue", "issue_comment", "issue_document"].includes(filters.entityType);
+      const skillCondition = filters.skillCondition
+        ?? await skillAccessService(db).activityCondition(filters.companyId, filters.entityType);
+      const conditions: SQL[] = [
+        eq(activityLog.companyId, filters.companyId),
+        skillCondition,
+        ...(needsDashboardActivityFilter ? [dashboardActivityCondition(filters.dashboardUserId)] : []),
+        ...(needsConversationFilter ? [dashboardAuditConversationCondition(filters.dashboardUserId, { joinedIssues: joinsIssues })] : []),
+        ...(!filters.entityType ? [sql<boolean>`${activityLog.entityType} <> 'case'`] : []),
+      ];
+      if (filters.agentId) conditions.push(eq(activityLog.agentId, filters.agentId));
+      if (filters.entityType) conditions.push(eq(activityLog.entityType, filters.entityType));
+      if (filters.entityId) conditions.push(eq(activityLog.entityId, filters.entityId));
+      if (joinsIssues) {
+        conditions.push(or(
+          sql`${activityLog.entityType} != 'issue'`,
+          and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`),
+        )!);
+      }
 
-      if (filters.agentId) {
-        conditions.push(eq(activityLog.agentId, filters.agentId));
-      }
-      if (filters.entityType) {
-        conditions.push(eq(activityLog.entityType, filters.entityType));
-      }
-      if (filters.entityId) {
-        conditions.push(eq(activityLog.entityId, filters.entityId));
-      }
+      const optionalIssuesJoinSql = joinsIssues
+        ? sql`left join ${issues} on ${activityLog.entityType} = 'issue'
+            and ${issues.companyId} = ${activityLog.companyId} and ${issues.id} = ${issueEntityUuid}`
+        : sql``;
+      const matchedSubquery = sql`(
+        select inner_matched.matched_id,
+          row_number() over (order by inner_matched.matched_created_at desc, inner_matched.matched_id desc) as ord
+        from (
+          select ${activityLog.id} as matched_id, ${activityLog.createdAt} as matched_created_at
+          from ${activityLog}
+          ${optionalIssuesJoinSql}
+          where ${and(...conditions)}
+          order by ${activityLog.createdAt} desc
+          limit ${limitLiteral}
+        ) inner_matched
+      ) as matched`;
 
-      if (filters.entityType && filters.entityType !== "issue") {
-        return db
-          .select()
-          .from(activityLog)
-          .where(and(...conditions))
-          .orderBy(desc(activityLog.createdAt))
-          .limit(limit);
-      }
-
-      return db
-        .select({ activityLog })
-        .from(activityLog)
-        .leftJoin(
-          issues,
-          and(
-            eq(activityLog.entityType, sql`'issue'`),
-            sql`${issues.id} = ${issueEntityUuid}`,
-          ),
-        )
-        .where(
-          and(
-            ...conditions,
-            or(
-              sql`${activityLog.entityType} != 'issue'`,
-              and(visibleIssueCondition(), filters.readCondition ?? sql<boolean>`true`),
-            ),
-          ),
-        )
-        .orderBy(desc(activityLog.createdAt))
-        .limit(limit)
+      return db.select({ activityLog }).from(activityLog)
+        .innerJoin(matchedSubquery, sql`${activityLog.id} = matched.matched_id`)
+        .where(eq(activityLog.companyId, filters.companyId))
+        .orderBy(sql`matched.ord asc`)
         .then((rows) => rows.map((r) => r.activityLog));
     },
 
@@ -654,43 +658,14 @@ export function activityService(db: Db) {
         .orderBy(commentId, activityLog.action, asc(activityLog.createdAt), asc(activityLog.id));
     },
 
-    inputFactsForIssues: async (
+    inputFactsForIssues: (
       companyId: string,
       commentIdsByIssue: ReadonlyMap<string, readonly string[]>,
-    ) => {
-      const result = new Map<string, Array<typeof activityLog.$inferSelect>>();
-      const nonEmptyIssueIds: string[] = [];
-      const allCommentIds = new Set<string>();
-      const allowedByIssue = new Map<string, Set<string>>();
-      for (const [issueId, ids] of commentIdsByIssue) {
-        result.set(issueId, []);
-        if (ids.length === 0) continue;
-        nonEmptyIssueIds.push(issueId);
-        const allowed = new Set(ids);
-        allowedByIssue.set(issueId, allowed);
-        for (const id of allowed) allCommentIds.add(id);
-      }
-      if (nonEmptyIssueIds.length === 0 || allCommentIds.size === 0) return result;
-      const commentId = sql<string>`${activityLog.details}->>'commentId'`;
-      const rows = await db
-        .selectDistinctOn([activityLog.entityId, commentId, activityLog.action])
-        .from(activityLog)
-        .where(and(
-          eq(activityLog.companyId, companyId),
-          eq(activityLog.entityType, "issue"),
-          inArray(activityLog.entityId, nonEmptyIssueIds),
-          sql`(${activityLog.details}->>'commentId') = any(${sql.param([...allCommentIds])}::text[])`,
-          inArray(activityLog.action, ["issue.queued_comment_steered", "issue.comment_added"]),
-          sql`${activityLog.details}->>'duplicate' is distinct from 'true'`,
-        ))
-        .orderBy(asc(activityLog.entityId), asc(commentId), asc(activityLog.action), asc(activityLog.createdAt), asc(activityLog.id));
-      for (const row of rows) {
-        const rowCommentId = typeof row.details?.commentId === "string" ? row.details.commentId : null;
-        if (!rowCommentId || !allowedByIssue.get(row.entityId)?.has(rowCommentId)) continue;
-        result.get(row.entityId)!.push(row);
-      }
-      return result;
-    },
+      options: {
+        minCreatedAt?: Date | null;
+        minCreatedAtByIssue?: ReadonlyMap<string, Date>;
+      } = {},
+    ) => queryActivityInputFactsForIssues(db, companyId, commentIdsByIssue, options),
 
     /** Adds actorName to each row; agents and API readers name the actor without its raw id. */
     withActorNames: async <T extends { actorType: string; actorId: string; companyId: string }>(rows: T[]): Promise<Array<T & { actorName: string }>> => {
@@ -698,8 +673,8 @@ export function activityService(db: Db) {
       const agentIds = [...new Set(rows.filter(row => row.actorType === "agent" && UUID_PATTERN.test(row.actorId)).map(row => row.actorId))];
       const userIds = [...new Set(rows.filter(row => row.actorType === "user" && row.actorId !== "local-board").map(row => row.actorId))];
       const [agentRows, userRows] = await Promise.all([
-        agentIds.length ? db.select({ id: agents.id, companyId: agents.companyId, name: agents.name }).from(agents).where(inArray(agents.id, agentIds)) : [],
-        userIds.length ? db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(inArray(authUsers.id, userIds)) : [],
+        agentIds.length ? db.select({ id: agents.id, companyId: agents.companyId, name: agents.name }).from(agents).where(inUuidArray(agents.id, agentIds)) : [],
+        userIds.length ? db.select({ id: authUsers.id, name: authUsers.name }).from(authUsers).where(sql`${authUsers.id} = any(${sql.param(userIds)}::text[])`) : [],
       ]);
       const agentNames = new Map(agentRows.map(row => [`${row.companyId}:${row.id}`, row.name]));
       const userNames = new Map(userRows.filter(row => row.name?.trim()).map(row => [row.id, row.name!.trim()]));
@@ -761,41 +736,7 @@ export function activityService(db: Db) {
       const uniqueIssueIds = [...new Set(issueIds.filter(Boolean))];
       const result = new Map<string, Array<typeof activityLog.$inferSelect>>(uniqueIssueIds.map((id) => [id, []]));
       if (uniqueIssueIds.length === 0) return result;
-      const boundedLimit = Math.max(1, Math.floor(limitPerIssue));
-      const rankedSubquery = sql`(
-        select combined_ranked.target_issue_id, combined_ranked.activity_id
-        from (
-          select combined.target_issue_id, combined.activity_id,
-            row_number() over (
-              partition by combined.target_issue_id
-              order by combined.created_at desc, combined.activity_id desc
-            ) as rn
-          from (
-            select ti.issue_id as target_issue_id, al.id as activity_id, al.created_at
-            from unnest(${sql.param(uniqueIssueIds)}::text[]) as ti(issue_id)
-            cross join lateral (
-              select id, created_at
-              from ${activityLog}
-              where company_id = ${companyId}::uuid
-                and entity_type = 'issue'
-                and entity_id = ti.issue_id
-              order by created_at desc, id desc
-              limit ${boundedLimit}
-            ) al
-            union all
-            select (details ->> 'sourceIssueId') as target_issue_id, id as activity_id, created_at
-            from ${activityLog}
-            where company_id = ${companyId}::uuid
-              and entity_type in ('project', 'company_skill')
-              and (
-                (entity_type = 'project' and action = 'project.created')
-                or (entity_type = 'company_skill' and action = 'company.skill_created')
-              )
-              and (details ->> 'sourceIssueId') = any(${sql.param(uniqueIssueIds)}::text[])
-          ) combined
-        ) combined_ranked
-        where combined_ranked.rn <= ${boundedLimit}
-      ) as ranked`;
+      const rankedSubquery = buildRankedActivityForIssuesSubquery(companyId, uniqueIssueIds, limitPerIssue);
       const rows = await db
         .select({ targetIssueId: sql<string>`ranked.target_issue_id`, activity: activityLog })
         .from(activityLog)
@@ -823,29 +764,24 @@ export function activityService(db: Db) {
       } = {},
     ) => {
       if (selectedRunIds && !selectedRunIds.length) return [];
+      if (!UUID_PATTERN.test(issueId)) return [];
       if (!options.skipLivenessBackfill) scheduleRunLivenessBackfill(companyId, issueId);
-      const runsQuery = db
+      const matchedRunsSubquery = buildMatchedRunsForIssuesSubquery({
+        companyId,
+        validIssueIds: [issueId],
+        limitPerIssue: limit,
+        selectedRunIds,
+      });
+      const runs = await db
         .select({
           runId: heartbeatRuns.id,
           ...runProjectionRestColumns(viewerUserId),
         })
         .from(heartbeatRuns)
         .innerJoin(agents, and(eq(agents.id, heartbeatRuns.agentId), eq(agents.companyId, heartbeatRuns.companyId)))
-        .where(and(
-          eq(heartbeatRuns.companyId, companyId),
-          sql`(not exists (select 1 from ${issues} where ${issues.id} = ${issueId}
-            and ${issues.companyId} = ${companyId} and ${issues.conversationAgentId} is not null)
-            or coalesce(${heartbeatRuns.nativeIssueId}::text, ${heartbeatRuns.issueId}::text,
-              ${heartbeatRuns.contextSnapshot} ->> 'issueId', ${heartbeatRuns.contextSnapshot} ->> 'taskId') = ${issueId})`,
-          ...(selectedRunIds ? [inUuidArray(heartbeatRuns.id, selectedRunIds)] : []),
-          sql`${heartbeatRuns.id} in (
-            select hr.id from ${heartbeatRuns} hr where hr.company_id = ${companyId} and hr.issue_id = ${issueId}
-            union
-            select al.run_id from ${activityLog} al where al.company_id = ${companyId}
-              and al.entity_type = 'issue' and al.entity_id = ${issueId} and al.run_id is not null)`,
-        ))
+        .innerJoin(matchedRunsSubquery, sql`${heartbeatRuns.id} = matched_runs.run_id`)
+        .where(eq(heartbeatRuns.companyId, companyId))
         .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id));
-      const runs = await (limit === undefined ? runsQuery : runsQuery.limit(limit));
       if (runs.length === 0) return [];
       const enriched = await enrichRunsForIssues(companyId, new Map([[issueId, runs]]), options.precomputedExecutionProjections);
       return enriched.get(issueId) ?? [];
@@ -859,6 +795,7 @@ export function activityService(db: Db) {
       options: {
         skipLivenessBackfill?: boolean;
         precomputedExecutionProjections?: PrecomputedExecutionProjections;
+        conversationIssueIds?: ReadonlySet<string>;
       } = {},
     ) => {
       const uniqueIssueIds = [...new Set(issueIds.filter(Boolean))];
@@ -868,44 +805,12 @@ export function activityService(db: Db) {
       }
       const runsByIssue = new Map<string, ProjectedRunRow[]>(uniqueIssueIds.map((id) => [id, []]));
       if (validIssueIds.length === 0) return enrichRunsForIssues(companyId, runsByIssue);
-      const boundedLimit = Math.max(1, Math.floor(limitPerIssue));
-      const matchedRunsSubquery = sql`(
-        select ti.issue_id::text as target_issue_id, top_runs.run_id
-        from unnest(${sql.param(validIssueIds)}::uuid[]) as ti(issue_id)
-        cross join lateral (
-          select hr.id as run_id
-          from ${heartbeatRuns} hr
-          inner join ${agents} ag
-            on ag.id = hr.agent_id and ag.company_id = hr.company_id
-          where hr.company_id = ${companyId}::uuid
-            and (
-              not exists (
-                select 1 from ${issues} iss
-                where iss.id = ti.issue_id
-                  and iss.company_id = ${companyId}::uuid
-                  and iss.conversation_agent_id is not null
-              )
-              or coalesce(
-                hr.native_issue_id::text,
-                hr.issue_id::text,
-                hr.context_snapshot ->> 'issueId',
-                hr.context_snapshot ->> 'taskId'
-              ) = ti.issue_id::text
-            )
-            and hr.id in (
-              select hr2.id from ${heartbeatRuns} hr2
-              where hr2.company_id = ${companyId}::uuid and hr2.issue_id = ti.issue_id
-              union
-              select al.run_id from ${activityLog} al
-              where al.company_id = ${companyId}::uuid
-                and al.entity_type = 'issue'
-                and al.entity_id = ti.issue_id::text
-                and al.run_id is not null
-            )
-          order by hr.created_at desc, hr.id desc
-          limit ${boundedLimit}
-        ) top_runs
-      ) as matched_runs`;
+      const matchedRunsSubquery = buildMatchedRunsForIssuesSubquery({
+        companyId,
+        validIssueIds,
+        limitPerIssue,
+        conversationIssueIds: options.conversationIssueIds,
+      });
       const projectedRows = await db
         .select({
           runId: heartbeatRuns.id,
