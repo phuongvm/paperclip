@@ -47,11 +47,19 @@ describe("mergeDirectoryWithBaseline Windows fsync compatibility", () => {
     const baseline = await captureDirectorySnapshot(targetDir);
     await fs.writeFile(path.join(incomingDir, "from-sandbox.txt"), "synced", "utf8");
 
-    await mergeDirectoryWithBaseline({
-      targetDir,
-      sourceDir: incomingDir,
-      baseline,
-    });
+    const prevPaperclipHome = process.env.PAPERCLIP_HOME;
+    process.env.PAPERCLIP_HOME = path.join(root, "paperclip-home");
+    try {
+      await mergeDirectoryWithBaseline({
+        targetDir,
+        sourceDir: incomingDir,
+        baseline,
+        checkRepositories: false,
+      });
+    } finally {
+      if (prevPaperclipHome === undefined) delete process.env.PAPERCLIP_HOME;
+      else process.env.PAPERCLIP_HOME = prevPaperclipHome;
+    }
 
     await expect(fs.readFile(path.join(targetDir, "from-sandbox.txt"), "utf8")).resolves.toBe("synced");
   }, 15_000);

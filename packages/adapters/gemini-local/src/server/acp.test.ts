@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import type { AdapterExecutionContext, AdapterInvocationMeta } from "@paperclipai/adapter-utils";
-import { runChildProcess } from "@paperclipai/adapter-utils/server-utils";
+import { linkPaperclipSkillDirectory, runChildProcess } from "@paperclipai/adapter-utils/server-utils";
 
 // Every test in this file needs a real teardown, so the mock below delegates
 // to the actual factory by default. Only the wiring test further down reads
@@ -608,6 +608,10 @@ describe("gemini_local ACP lane", () => {
     // seam forwards into the sandbox — so pre-selecting api-key auth is backed by a
     // credential that is actually available in-sandbox. A stray host-only key must
     // NOT be relied on, so we clear it to prove the selection comes from the run env.
+    await fs.mkdir(path.join(root, "other/skill"), { recursive: true });
+    await fs.writeFile(path.join(root, "other/skill/SKILL.md"), "MADE-UP OTHER SKILL");
+    await fs.mkdir(path.join(hostHome, ".gemini/skills"), { recursive: true });
+    await linkPaperclipSkillDirectory(path.join(root, "other/skill"), path.join(hostHome, ".gemini/skills/other"));
     const SECRET_KEY = "AIza-secret-key-value-SENTINEL";
     process.env.HOME = hostHome;
     delete process.env.GEMINI_API_KEY;
@@ -660,6 +664,7 @@ describe("gemini_local ACP lane", () => {
     expect(remappedHome).not.toBe(hostHome);
     expect(remappedHome).toContain(".paperclip-runtime");
     // Seeded: skills copied into $HOME/.gemini/skills (local runner = host FS).
+    expect(await fs.readdir(path.join(remappedHome, ".gemini", "skills"))).toEqual(["review"]);
     await expect(
       fs.readFile(path.join(remappedHome, ".gemini", "skills", "review", "SKILL.md"), "utf8"),
     ).resolves.toContain("review skill");

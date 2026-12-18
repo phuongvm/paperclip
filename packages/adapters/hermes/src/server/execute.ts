@@ -18,6 +18,7 @@
  *   --source           session source tag for filtering
  */
 
+import { readInstructionsFile } from "@paperclipai/adapter-utils/folder-files";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -442,7 +443,7 @@ export async function execute(
   let agentInstructions = "";
   if (instructionsFilePath) {
     try {
-      agentInstructions = await fs.readFile(instructionsFilePath, "utf-8");
+      agentInstructions = await readInstructionsFile(ctx, instructionsFilePath);
       const loadedInstructionsLength = agentInstructions.length;
       const instructionsFileDir = path.dirname(instructionsFilePath);
       agentInstructions += `\nThe above agent instructions were loaded from ${instructionsFilePath}. Resolve any relative file references from ${instructionsFileDir}/.`;
