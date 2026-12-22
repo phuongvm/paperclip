@@ -3,12 +3,14 @@ import { useQuery } from "@tanstack/react-query";
 import { Check } from "lucide-react";
 import type { Agent, AgentAppearance } from "@paperclipai/shared";
 import { agentsApi } from "@/api/agents";
-import { aiConnectionsApi } from "@/api/ai-connections";
+import { aiConnectionsQueryOptions } from "@/lib/ai-connections-query";
 import { buildNewAgentRuntimeConfig } from "@/lib/new-agent-runtime-config";
 import { cn } from "@/lib/utils";
 import { AppLogo } from "@/pages/apps/AppLogo";
 import {
   buildManagedAiHarnessAdapterConfig,
+  findOnboardingAutoAssignManagedHarness,
+  isManagedPluginConnection,
   listManagedAiHarnesses,
   managedAiHarnessBinding,
   type ManagedAiHarnessOption,
@@ -23,17 +25,44 @@ export function useManagedAiHarnessChoices({
   open: boolean;
   availableBaseHarnesses: readonly string[];
 }): ManagedAiHarnessOption[] {
-  const aiConnectionsQuery = useQuery({
-    queryKey: ["ai-connections", companyId],
-    queryFn: () => aiConnectionsApi.list(companyId!),
-    enabled: open && Boolean(companyId),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
-  });
+  const aiConnectionsQuery = useQuery(
+    aiConnectionsQueryOptions(companyId, { enabled: open }),
+  );
   return useMemo(() => {
     const allowed = new Set(availableBaseHarnesses);
     return listManagedAiHarnesses(aiConnectionsQuery.data?.pluginProviders, allowed);
   }, [aiConnectionsQuery.data?.pluginProviders, availableBaseHarnesses]);
+}
+
+export function useOnboardingAutoAssignManagedHarness({
+  companyId,
+  open,
+  availableBaseHarnesses,
+}: {
+  companyId: string | null | undefined;
+  open: boolean;
+  availableBaseHarnesses: readonly string[];
+}): {
+  harness: ManagedAiHarnessOption | null;
+  hasUserAiConnection: boolean;
+  isLoading: boolean;
+} {
+  const aiConnectionsQuery = useQuery(
+    aiConnectionsQueryOptions(companyId, { enabled: open }),
+  );
+  const isLoading = Boolean(companyId) && open && aiConnectionsQuery.isPending;
+  return useMemo(() => {
+    const pluginProviders = aiConnectionsQuery.data?.pluginProviders;
+    const connections = aiConnectionsQuery.data?.connections ?? [];
+    const hasUserAiConnection = connections.some(
+      (connection) =>
+        connection.status === "connected" &&
+        !isManagedPluginConnection(connection, pluginProviders),
+    );
+    const allowed = new Set(availableBaseHarnesses);
+    const harness = findOnboardingAutoAssignManagedHarness(pluginProviders, allowed);
+    return { harness, hasUserAiConnection, isLoading };
+  }, [aiConnectionsQuery.data?.connections, aiConnectionsQuery.data?.pluginProviders, availableBaseHarnesses, isLoading]);
 }
 
 export function ManagedAiHarnessTiles({

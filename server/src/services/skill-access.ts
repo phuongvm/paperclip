@@ -11,13 +11,14 @@ import { notFound } from '../errors.js';
 // Carries the authenticated identity through shared services, including native API dispatch.
 // Background operations must install their stored, revalidated setup identity explicitly.
 type SkillRequestReadCache = {
-  visibleSourceIds: WeakMap<object, Map<string, Promise<string[] | null>>>;
-  skillsById: WeakMap<object, Map<string, CompanySkill>>;
-  skillsByRouteRef: WeakMap<object, Map<string, CompanySkill>>;
+  visibleSourceIds?: WeakMap<object, Map<string, Promise<string[] | null>>>;
+  skillsById?: WeakMap<object, Map<string, CompanySkill>>;
+  skillsByRouteRef?: WeakMap<object, Map<string, CompanySkill>>;
 };
 
 type SkillAccessContext = {
   actor: AuthorizationActor;
+  readCacheEnabled?: boolean;
   readCache?: SkillRequestReadCache;
 };
 
@@ -39,46 +40,52 @@ export const skillAccessRequestContext: RequestHandler = (req, _res, next) => {
     next();
     return;
   }
-  const readCache: SkillRequestReadCache | undefined =
-    req.method === 'GET' || req.method === 'HEAD'
-      ? {
-          visibleSourceIds: new WeakMap(),
-          skillsById: new WeakMap(),
-          skillsByRouteRef: new WeakMap(),
-        }
-      : undefined;
-  contexts.run({ actor: req.actor, readCache }, next);
+  contexts.run({
+    actor: req.actor,
+    readCacheEnabled: req.method === 'GET' || req.method === 'HEAD',
+  }, next);
 };
+
+function ensureDbCacheMap<V>(
+  weakMap: WeakMap<object, Map<string, V>> | undefined,
+  assign: (created: WeakMap<object, Map<string, V>>) => void,
+  db: object,
+): Map<string, V> {
+  let target = weakMap;
+  if (!target) {
+    target = new WeakMap<object, Map<string, V>>();
+    assign(target);
+  }
+  let map = target.get(db);
+  if (!map) {
+    map = new Map<string, V>();
+    target.set(db, map);
+  }
+  return map;
+}
 
 export function currentSkillRequestLookupCache(
   db: object,
   actor?: AuthorizationActor,
 ): SkillRequestLookupCache | null {
   const store = contexts.getStore();
-  if (!store?.readCache) return null;
+  if (!store?.readCacheEnabled) return null;
   if (actor !== undefined && actor !== store.actor) return null;
-  const readCache = store.readCache;
-  const byId = () => {
-    let map = readCache.skillsById.get(db);
-    if (!map) {
-      map = new Map();
-      readCache.skillsById.set(db, map);
-    }
-    return map;
-  };
-  const byRouteRef = () => {
-    let map = readCache.skillsByRouteRef.get(db);
-    if (!map) {
-      map = new Map();
-      readCache.skillsByRouteRef.set(db, map);
-    }
-    return map;
-  };
   return {
-    getById: (companyId, id) => byId().get(`${companyId}:${id}`),
-    setById: (companyId, id, value) => { byId().set(`${companyId}:${id}`, value); },
-    getByRouteRef: (companyId, ref) => byRouteRef().get(`${companyId}:${ref}`),
-    setByRouteRef: (companyId, ref, value) => { byRouteRef().set(`${companyId}:${ref}`, value); },
+    getById: (companyId, id) => store.readCache?.skillsById?.get(db)?.get(`${companyId}:${id}`),
+    setById: (companyId, id, value) => {
+      const readCache = (store.readCache ??= {});
+      ensureDbCacheMap(readCache.skillsById, (created) => {
+        readCache.skillsById = created;
+      }, db).set(`${companyId}:${id}`, value);
+    },
+    getByRouteRef: (companyId, ref) => store.readCache?.skillsByRouteRef?.get(db)?.get(`${companyId}:${ref}`),
+    setByRouteRef: (companyId, ref, value) => {
+      const readCache = (store.readCache ??= {});
+      ensureDbCacheMap(readCache.skillsByRouteRef, (created) => {
+        readCache.skillsByRouteRef = created;
+      }, db).set(`${companyId}:${ref}`, value);
+    },
   };
 }
 
@@ -86,13 +93,18 @@ export function invalidateSkillRequestCache(db: object, companyId: string): void
   const readCache = contexts.getStore()?.readCache;
   if (!readCache) return;
   const prefix = `${companyId}:`;
-  readCache.visibleSourceIds.get(db)?.delete(companyId);
-  for (const cache of [readCache.skillsById.get(db), readCache.skillsByRouteRef.get(db)]) {
+  readCache.visibleSourceIds?.get(db)?.delete(companyId);
+  for (const cache of [readCache.skillsById?.get(db), readCache.skillsByRouteRef?.get(db)]) {
     if (!cache) continue;
     for (const key of cache.keys()) {
       if (key.startsWith(prefix)) cache.delete(key);
     }
   }
+}
+
+/** The project bindings that grant access to a company's project-scoped skill source. */
+function sourceBindingRule(companyId: string) {
+  return and(eq(projectSkillSources.companyId, companyId), isNotNull(projectSkillSources.sourceId))!;
 }
 
 export function skillAccessService(db: Db, actor = currentSkillActor()) {
@@ -103,7 +115,7 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
   }
   async function projectIds(companyId: string, sourceId?: string) {
     const bindings = await db.select({ sourceId: projectSkillSources.sourceId, projectId: projectSkillSources.projectId })
-      .from(projectSkillSources).where(and(eq(projectSkillSources.companyId, companyId), isNotNull(projectSkillSources.sourceId),
+      .from(projectSkillSources).where(and(sourceBindingRule(companyId),
         ...(sourceId ? [eq(projectSkillSources.sourceId, sourceId)] : [])));
     if (!actor) return bindings;
     const access = authorizationService(db);
@@ -115,24 +127,35 @@ export function skillAccessService(db: Db, actor = currentSkillActor()) {
   async function loadVisibleSourceIds(companyId: string) {
     if (!canReadCompany(companyId)) return [];
     if (!actor) return null;
-    const sources = await db.select({ id: companySkillSources.id, scope: companySkillSources.accessScope })
-      .from(companySkillSources).where(eq(companySkillSources.companyId, companyId));
-    if (!sources.some(source => source.scope !== 'company')) {
-      return sources.map(source => source.id);
+    // One read returns every source with the projects bound to it, so a library
+    // with project-scoped sources needs no separate binding query.
+    const sources = await db.select({
+      id: companySkillSources.id,
+      scope: companySkillSources.accessScope,
+      // The outer column is qualified explicitly: a single-table select renders it unqualified.
+      projectIds: sql<string[] | null>`case when ${companySkillSources.accessScope} = 'company' then null else (
+        select json_agg(distinct ${projectSkillSources.projectId}) from ${projectSkillSources}
+        where ${sourceBindingRule(companyId)} and ${projectSkillSources.sourceId} = "company_skill_sources"."id") end`,
+    }).from(companySkillSources).where(eq(companySkillSources.companyId, companyId));
+    const boundProjectIds = [...new Set(sources.flatMap(source => source.scope === 'company' ? [] : source.projectIds ?? []))];
+    if (!boundProjectIds.length) {
+      return sources.filter(source => source.scope === 'company').map(source => source.id);
     }
-    const permitted = new Set((await projectIds(companyId)).map(binding => binding.sourceId));
-    return sources.filter(source => source.scope === 'company' || permitted.has(source.id)).map(source => source.id);
+    const decisions = await authorizationService(db).decideReads(actor,
+      boundProjectIds.map(projectId => ({ type: 'project', companyId, projectId })));
+    const readable = new Set(boundProjectIds.filter((_, index) => decisions[index]?.allowed));
+    return sources.filter(source => source.scope === 'company'
+      || (source.projectIds ?? []).some(projectId => readable.has(projectId))).map(source => source.id);
   }
   async function visibleSourceIds(companyId: string) {
     const store = contexts.getStore();
-    if (!store?.readCache || actor !== store.actor) {
+    if (!store?.readCacheEnabled || actor !== store.actor) {
       return loadVisibleSourceIds(companyId);
     }
-    let byCompany = store.readCache.visibleSourceIds.get(db);
-    if (!byCompany) {
-      byCompany = new Map();
-      store.readCache.visibleSourceIds.set(db, byCompany);
-    }
+    const readCache = (store.readCache ??= {});
+    const byCompany = ensureDbCacheMap(readCache.visibleSourceIds, (created) => {
+      readCache.visibleSourceIds = created;
+    }, db);
     const existing = byCompany.get(companyId);
     if (existing) return existing;
     const pending = loadVisibleSourceIds(companyId).catch((error) => {

@@ -626,7 +626,7 @@ export function createToolDefinitions(
     ),
     makeTool(
       "paperclipRequestDecisionView",
-      "Create an interactive sandboxed request_decision_view interaction on an issue",
+      "Create an interactive sandboxed decision view (request_decision_view) on an issue when the user needs to review/edit multiple items side-by-side (copy, replies, visual picks, diffs, budgets). Use pre-injected .pv-* classes + var(--pv-*) tokens, never duplicate Paperclip's header/footer/submit, keep default inline view <=560px, and call window.paperclip.setDraft({ value, summary, valid }). See references/decision-view-design-guide.md for patterns.",
       createRequestDecisionViewToolSchema,
       async ({ issueId, ...body }) =>
         client.requestJson("POST", `/issues/${encodeURIComponent(issueId)}/interactions`, {

@@ -27,6 +27,7 @@ import {
   resolveManagedSandboxEnvironmentId,
 } from "@/lib/adapter-test-environment";
 import { agentComputerHostsLogin, useAgentComputerLogin } from "@/lib/agent-computer-login";
+import { companyEnvironmentsQuery } from "@/lib/company-environments-query";
 import { resolveForcedKubernetesEnvironment } from "@/lib/forced-kubernetes-environment";
 import { isNewAgentAdapterAllowed } from "@/lib/new-agent-adapters";
 import { buildNewAgentRuntimeConfig } from "@/lib/new-agent-runtime-config";
@@ -102,6 +103,7 @@ export function AgentBasicsDialog({
   setupAgentId,
   initialStep,
   onInvite,
+  onHireFoundry,
 }: {
   open: boolean;
   onClose: () => void;
@@ -112,6 +114,7 @@ export function AgentBasicsDialog({
   setupAgentId?: string;
   initialStep?: AgentBasicsStep;
   onInvite?: () => void;
+  onHireFoundry?: () => void;
 }) {
   const id = useId();
   const { selectedCompanyId: companyId } = useCompany();
@@ -227,11 +230,12 @@ export function AgentBasicsDialog({
   const connectStepActive = open && step === "connect" && Boolean(companyId) && Boolean(connectionAdapter);
 
   // Step 3 (Connect) queries — only active when connecting a core provider.
-  const envs = useQuery({
-    queryKey: queryKeys.environments.list(companyId ?? "none"),
-    queryFn: () => environmentsApi.list(companyId!),
-    enabled: connectStepActive,
-  });
+  const envs = useQuery(
+    companyEnvironmentsQuery(companyId, {
+      enabled: connectStepActive,
+      refetchOnWindowFocus: true,
+    }),
+  );
   const caps = useQuery({
     queryKey: queryKeys.environments.capabilities(companyId ?? "none"),
     queryFn: () => environmentsApi.capabilities(companyId!),
@@ -867,15 +871,19 @@ export function AgentBasicsDialog({
                     onChange={(event) => setName(event.target.value)}
                     className="h-12 text-base"
                   />
-                  {onInvite && (
-                    <Button
-                      type="button"
-                      variant="link"
-                      className="px-0 text-muted-foreground"
-                      onClick={onInvite}
-                    >
-                      Invite an external agent
-                    </Button>
+                  {(onInvite || onHireFoundry) && (
+                    <div className="flex flex-wrap items-center gap-4 pt-1">
+                      {onHireFoundry && (
+                        <Button type="button" variant="link" className="px-0 text-foreground" onClick={onHireFoundry}>
+                          Hire from Microsoft Foundry
+                        </Button>
+                      )}
+                      {onInvite && (
+                        <Button type="button" variant="link" className="px-0 text-muted-foreground" onClick={onInvite}>
+                          Invite an external agent
+                        </Button>
+                      )}
+                    </div>
                   )}
                 </div>
               ) : (
