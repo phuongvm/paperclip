@@ -51,6 +51,7 @@ export interface AgentKey {
 export interface AdapterModel {
   id: string;
   label: string;
+  access?: string;
   providerId?: string;
   providerLabel?: string;
   rawModelId?: string;
@@ -117,6 +118,7 @@ export interface AgentPrewarmRequest {
   mode?: AgentPrewarmMode;
   previousAgentId?: string;
   projectId?: string | null;
+  issueId?: string | null;
   mentionedSkillKeys?: string[];
 }
 

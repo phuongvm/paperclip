@@ -101,6 +101,22 @@ const PROVIDER_META: Record<
   },
 };
 
+export type CoreProviderAdapterType = Exclude<ProviderAuthAdapterType, "hermes_local">;
+
+export function providerMetaForAdapter(adapterType: CoreProviderAdapterType): {
+  label: string;
+  envKey: string;
+  aiProvider: Extract<AiProvider, "anthropic" | "openai" | "xai" | "google">;
+  apiKeyOnly?: boolean;
+  optionalApiKey?: boolean;
+};
+export function providerMetaForAdapter(adapterType: ProviderAuthAdapterType): {
+  label: string;
+  envKey: string;
+  aiProvider?: Extract<AiProvider, "anthropic" | "openai" | "xai" | "google">;
+  apiKeyOnly?: boolean;
+  optionalApiKey?: boolean;
+};
 export function providerMetaForAdapter(adapterType: ProviderAuthAdapterType) {
   return PROVIDER_META[adapterType];
 }
